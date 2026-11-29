@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
 
-VERSION="1.0.45"
+VERSION="1.0.46"
 VENV_DIR="$PROJECT_DIR/.venv"
 DEPS_STAMP="$VENV_DIR/.deps-termux-${VERSION}"
 
@@ -46,12 +46,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ ! -f "$PROJECT_DIR/web/dist/index.html" ]; then
-  echo "[Error] Missing web/dist/index.html. Run 'bash ops/install-termux.sh' or build frontend first."
+  echo "[Error] Missing web/dist/index.html. Please use the android-termux or prebuilt bundle."
   exit 1
 fi
 
 if [ ! -x "$VENV_DIR/bin/uvicorn" ] || [ ! -f "$DEPS_STAMP" ]; then
-  echo "[Setup] Termux dependencies not initialized yet; running install-termux.sh..."
+  echo "[Setup] Initializing Termux environment (first run only)..."
   bash "$PROJECT_DIR/ops/install-termux.sh"
 fi
 
@@ -77,43 +77,50 @@ export DRAWING_COLAB_CREDENTIALS="${DRAWING_COLAB_CREDENTIALS:-$PROJECT_DIR/conf
 export DRAWING_DRIVE_CREDENTIALS="${DRAWING_DRIVE_CREDENTIALS:-$PROJECT_DIR/config/private/drive.json}"
 export PYTHONUNBUFFERED=1
 
+FIRST_BOOT=0
+if [ ! -f "$DRAWING_DATA/admin-password" ]; then
+  FIRST_BOOT=1
+fi
+
 echo "============================================================"
 echo "  Drawing Studio v${VERSION} (Android Termux)"
 echo "  Listen URL   : http://${HOST}:${PORT}"
-echo "  Local URL    : http://127.0.0.1:${PORT}"
+echo "  Browser URL  : http://127.0.0.1:${PORT}"
 echo "  Data Dir     : $DRAWING_DATA"
 echo "  Wake Lock    : $([ "$WAKELOCK_ACQUIRED" -eq 1 ] && echo "enabled (termux-wake-lock)" || echo "unavailable / skipped")"
 if [ -f "$DRAWING_DATA/admin-password" ]; then
   if [ "$SHOW_PASSWORD" -eq 1 ]; then
     echo "  Admin Pass   : $(cat "$DRAWING_DATA/admin-password")"
   else
-    echo "  Admin Pass   : see $DRAWING_DATA/admin-password"
+    echo "  Admin Pass   : see $DRAWING_DATA/admin-password (or pass --show-password)"
   fi
 else
-  echo "  Admin Pass   : generated on first boot -> $DRAWING_DATA/admin-password"
+  echo "  Admin Pass   : will be generated on boot -> printed below once ready"
 fi
 echo "============================================================"
 echo "  Stop anytime with Ctrl+C."
 
-if [ "${DRAWING_NO_OPEN:-0}" != "1" ]; then
-  (
-    i=0
-    while [ "$i" -lt 45 ]; do
-      if command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
-        echo ""
-        echo "[Ready] Drawing Studio is live at http://127.0.0.1:${PORT}"
-        if [ -f "$DRAWING_DATA/admin-password" ]; then
-          echo "[Login] Password file: $DRAWING_DATA/admin-password"
+(
+  i=0
+  while [ "$i" -lt 45 ]; do
+    if command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+      echo ""
+      echo "[Ready] Drawing Studio is live at http://127.0.0.1:${PORT}"
+      if [ -f "$DRAWING_DATA/admin-password" ]; then
+        if [ "$FIRST_BOOT" -eq 1 ] || [ "$SHOW_PASSWORD" -eq 1 ]; then
+          echo "[Login] 管理员密码: $(cat "$DRAWING_DATA/admin-password")"
+        else
+          echo "[Login] 密码文件: $DRAWING_DATA/admin-password"
         fi
-        if command -v termux-open-url >/dev/null 2>&1; then
-          termux-open-url "http://127.0.0.1:${PORT}" >/dev/null 2>&1 || true
-        fi
-        break
       fi
-      i=$((i + 1))
-      sleep 1
-    done
-  ) &
-fi
+      if [ "${DRAWING_NO_OPEN:-0}" != "1" ] && command -v termux-open-url >/dev/null 2>&1; then
+        termux-open-url "http://127.0.0.1:${PORT}" >/dev/null 2>&1 || true
+      fi
+      break
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+) &
 
 exec "$VENV_DIR/bin/uvicorn" backend.main:app --host "$HOST" --port "$PORT" --proxy-headers

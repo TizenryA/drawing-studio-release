@@ -1,4 +1,4 @@
-# Drawing Studio (`v1.0.45`)
+# Drawing Studio (`v1.0.46`)
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
 [![Live Preview](https://img.shields.io/badge/Demo-%E5%9C%A8%E7%BA%BF%E5%89%8D%E7%AB%AF%E9%A2%84%E8%A7%88-0ea5e9.svg)](https://tizenrya.github.io/drawing-studio-release/)
@@ -180,19 +180,17 @@ python3 ops/import_workflows.py --dry-run
 python3 ops/import_workflows.py
 ```
 
-### 5. Android 手机端部署（Termux 后端 + Android APK / PWA）
+### 5. Android 手机端部署（一体化独立 APK / Termux 一键脚本 / PWA）
 
-不想开电脑或服务器，可以直接在 **Android 手机本地 Termux** 运行完整 Drawing Studio 控制端（AI 推理仍在 Google Colab GPU 执行，手机仅占用极少内存）：
-
-- **Termux 一键安装与启动（推荐直接解压 Release 中的 `drawing-studio-1.0.45-android-termux.zip`）**：
+- **方案 A · 一体化全栈 Android APK（`drawing-studio-1.0.46-android.apk`，推荐，开箱即用免 Termux）**：
+  - 安装打开即可在手机本地运行完整的 Python 3.12 + FastAPI + SQLite 控制面与 React 前端，并内置全部 **30 个预置公开工作流**，登录页支持 **一键填入本机初始密码**。
+  - 原生集成 Android 前台保活服务（`StudioServerService`）、`MediaStore.Downloads/DrawingStudio/` 原图与批量 ZIP 下载、`MediaMetadataRetriever` 视频封面与抽帧、系统浏览器 Google OAuth 跳转，以及「切换运行模式 / 服务器」（可随时改为连接远程 Termux / Docker / VPS）。工程源码见 [android/](./android/README.md)。
+- **方案 B · Termux 一行命令一键运行（免 Rust 秒装依赖）**：
   ```bash
-  bash ops/install-termux.sh
-  bash ops/start-termux.sh
+  curl -fsSL https://raw.githubusercontent.com/TizenryA/drawing-studio-release/main/ops/termux-oneclick.sh | bash
   ```
-  支持 `--lan` 局域网共享、`termux-wake-lock` 后台唤醒锁，以及 `--install-widget` 添加 Termux:Widget 桌面一键启动图标。完整排障指南见 [ops/README-TERMUX.md](./ops/README-TERMUX.md)。
-- **配套 Android APK（`drawing-studio-1.0.45-android.apk`）与 PWA**：
-  - 安装 APK 后默认连接本机 Termux（`http://127.0.0.1:8790`），也支持在登录页或设置页随时切换远程 VPS / Docker / 局域网服务器地址，内置连通性探测、多图相册上传、`accounts.google.com` 系统浏览器 OAuth 跳转与原生 `Downloads/DrawingStudio/` 分片下载保存（工程源码位于 [android/](./android/README.md)）。
-  - 浏览器访问同样内置 Web App 清单（`manifest.webmanifest`）与桌面图标，支持 Chrome / Safari 一键 **添加到主屏幕** 作为 PWA 运行。
+  或下载 Release 中的 `drawing-studio-1.0.46-android-termux.zip` 解压后，直接执行根目录的 `bash run-termux.sh`（内含详细说明文件 `TERMUX-使用说明.txt`），同样支持 `--lan` 局域网共享与 Termux:Widget 桌面图标，完整排障见 [ops/README-TERMUX.md](./ops/README-TERMUX.md)。
+- **方案 C · PWA 添加到主屏幕**：浏览器访问任意部署实例均提供 `manifest.webmanifest` 与桌面图标，支持 Chrome / Safari 一键 **添加到主屏幕** 独立窗口运行。
 
 ---
 

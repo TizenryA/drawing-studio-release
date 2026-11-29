@@ -581,9 +581,24 @@ export default function App() {
               <LogIn size={17} />
               {logging ? '正在登录…' : '进入工作台'}
             </Button>
+            {typeof window !== 'undefined' && window.DrawingStudioAndroid?.getLocalAdminPassword && (() => {
+              const localPw = window.DrawingStudioAndroid.getLocalAdminPassword();
+              if (!localPw) return null;
+              return (
+                <Button
+                  type="button"
+                  onClick={() => {
+                    setPassword(localPw);
+                    setNotice?.('已自动填入内置后端管理员初始密码');
+                  }}
+                >
+                  一键填入本机初始密码
+                </Button>
+              );
+            })()}
             {typeof window !== 'undefined' && window.DrawingStudioAndroid?.openServerSettings && (
               <Button type="button" onClick={() => window.DrawingStudioAndroid.openServerSettings()}>
-                切换服务器地址
+                切换运行模式 / 服务器
               </Button>
             )}
           </form>

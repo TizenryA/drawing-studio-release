@@ -1,28 +1,25 @@
-# Drawing Studio · Android APK 客户端（v1.0.45）
+# Drawing Studio · 全栈独立 Android APK（v1.0.46）
 
-本目录包含 **Drawing Studio Android 原生壳客户端** 源码与容器化编译配置（`com.tizenry.drawingstudio`）。
+本目录包含 **Drawing Studio 一体化 Android APK** 工程（`com.tizenry.drawingstudio`，基于 **Chaquopy 17.2.0** 内嵌完整 Python 3.12 + FastAPI + Uvicorn + Pillow + SQLite 控制面与 React `web/dist/` 前端及全部 30 个预置公开工作流）。
 
-## 特性
-- **零侵入适配**：同时兼容手机本地 Termux 后端（默认 `http://127.0.0.1:8790`）、局域网 NAS / Docker 与公网 HTTPS 域名。
-- **内置服务器切换器**：首次打开支持快速填入本机 Termux、历史服务器列表、`/api/health` 一键连通测速；在 Web 设置页与登录页均提供「切换服务器地址」入口。
-- **原生图库与批量 ZIP 下载**：通过 `window.DrawingStudioAndroid` Bridge + 分片传输直接写入手机系统 `下载/DrawingStudio/`（`MediaStore.Downloads`），支持大图、高清视频与批量 ZIP 打包不截断。
-- **Google OAuth 外置浏览器**：识别 `accounts.google.com` 等外部域名自动跳转系统浏览器授权，规避 WebView `disallowed_useragent` 限制。
-- **多图上传**：支持从手机相册多选参考图与视频直接上传到工作台。
+## 安装即用能力
+- **内置全栈模式（默认，免 Termux / 免服务器）**：安装 APK 打开即可自动启动前台服务 `StudioServerService` 运行完整 FastAPI 后端（`127.0.0.1:8790`，可选绑定 `0.0.0.0` 共享局域网），登录页提供 **一键填入本机初始密码** 快捷按钮。
+- **内置 30 个公开工作流**：首次启动自动将预置的 MOSS / Krea2 / Anima / Illustrious / MiniMax H3 / SeedVR2 工作流写入本地私有数据目录，并保留后续用户自定义修改。
+- **视频原生封面与抽帧**：通过 Android `MediaMetadataRetriever` 桥接生成视频缩略图与首尾帧提取（无需外置 ffmpeg 即可完成图库归档与视频预览）。
+- **远程模式兼容**：可在设置或登录页随时切换到「远程服务器模式」连接 Termux、NAS Docker 或 VPS。
+- **原生下载与外置 OAuth**：支持通过 `MediaStore.Downloads` 将高清原图、视频及批量 ZIP 分片保存到系统 `下载/DrawingStudio/`；Google OAuth 自动跳转系统浏览器授权。
 
-## 使用 Docker 一键构建与签名 Release APK
-
-无需在本机安装 JDK 或 Android Studio：
+## 构建环境与编译命令（Docker 一键编译 Release APK）
 
 ```bash
-# 1. 构建编译环境镜像
-docker build -f android/Dockerfile.build -t drawing-studio-android-builder:34 android
+# 1. 先构建最新前端产物并同步嵌入脚本/工作流到 android Staging 目录
+cd web && npm ci && npm run build && cd ..
+bash android/prepare-embedded-assets.sh
 
-# 2. 准备签名密钥（放在项目目录外部，切勿提交到 Git）
-mkdir -p ~/.drawing-android-keystore
-keytool -genkeypair -v -keystore ~/.drawing-android-keystore/release.jks \
-  -alias drawingstudio -keyalg RSA -keysize 2048 -validity 10000
+# 2. 构建带 Python 3.12 + Android SDK 34 + Gradle 8.9 的编译镜像
+docker build -f android/Dockerfile.build -t drawing-studio-android-builder:34-py312 android
 
-# 3. 编译 Release APK
+# 3. 使用独立签名密钥编译 Release APK（仅包含 arm64-v8a，真机体积精简）
 docker run --rm \
   -v "$(pwd)/android":/workspace \
   -v ~/.drawing-android-keystore:/keystore:ro \
@@ -30,8 +27,8 @@ docker run --rm \
   -e RELEASE_STORE_PASSWORD="你的密码" \
   -e RELEASE_KEY_ALIAS=drawingstudio \
   -e RELEASE_KEY_PASSWORD="你的密码" \
-  drawing-studio-android-builder:34 \
+  drawing-studio-android-builder:34-py312 \
   gradle --no-daemon assembleRelease
 ```
 
-输出产物位于 `android/app/build/outputs/apk/release/app-release.apk`。
+输出产物：`android/app/build/outputs/apk/release/app-release.apk`。

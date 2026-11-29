@@ -1,12 +1,15 @@
 package com.tizenry.drawingstudio;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -30,10 +33,14 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -51,24 +58,37 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "1.0.45";
+    private static final String APP_VERSION = "1.0.46";
     private static final String PREFS_NAME = "drawing_studio_prefs";
+    private static final String KEY_MODE = "run_mode";
+    private static final String KEY_EMBEDDED_LAN = "embedded_lan";
     private static final String KEY_SERVER_URL = "server_url";
     private static final String KEY_HISTORY = "server_history";
-    private static final String KEY_CONFIGURED = "configured_once";
-    private static final String DEFAULT_SERVER_URL = "http://127.0.0.1:8790";
+    private static final String KEY_ASKED_NOTIF = "asked_notif";
+    private static final String MODE_EMBEDDED = "embedded";
+    private static final String MODE_REMOTE = "remote";
+    private static final String EMBEDDED_URL = "http://127.0.0.1:8790";
+    private static final int EMBEDDED_PORT = 8790;
     private static final int FILE_CHOOSER_REQ = 4001;
+    private static final int NOTIF_PERM_REQ = 4002;
 
     private WebView webView;
     private ProgressBar progressBar;
     private SharedPreferences prefs;
     private ValueCallback<Uri[]> filePathCallback;
-    private String currentServerUrl = DEFAULT_SERVER_URL;
-    private boolean showingOfflinePage = false;
+
+    private String currentMode = MODE_EMBEDDED;
+    private boolean embeddedLan = false;
+    private String remoteServerUrl = EMBEDDED_URL;
+    private String currentServerUrl = EMBEDDED_URL;
+    private volatile String currentLoadedUrl = "";
+    private boolean showingSplashOrError = false;
     private long lastBackPressMs = 0L;
+    private final AtomicInteger bootEpoch = new AtomicInteger(0);
 
     private final Map<String, StringBuilder> pendingTransfers = new ConcurrentHashMap<>();
 
@@ -77,7 +97,9 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        currentServerUrl = normalizeUrl(prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL));
+        currentMode = prefs.getString(KEY_MODE, MODE_EMBEDDED);
+        embeddedLan = prefs.getBoolean(KEY_EMBEDDED_LAN, false);
+        remoteServerUrl = normalizeUrl(prefs.getString(KEY_SERVER_URL, EMBEDDED_URL));
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#111827"));
@@ -101,10 +123,99 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         configureWebView();
+        maybeRequestNotificationPermission();
+        applyActiveMode(false);
+    }
 
-        loadServerUrl(currentServerUrl);
-        if (!prefs.getBoolean(KEY_CONFIGURED, false)) {
-            root.post(this::showServerDialog);
+    private void maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 && MODE_EMBEDDED.equals(currentMode)) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    && !prefs.getBoolean(KEY_ASKED_NOTIF, false)) {
+                prefs.edit().putBoolean(KEY_ASKED_NOTIF, true).apply();
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIF_PERM_REQ);
+            }
+        }
+    }
+
+    private void applyActiveMode(boolean forceRestartEmbedded) {
+        if (MODE_EMBEDDED.equals(currentMode)) {
+            currentServerUrl = EMBEDDED_URL;
+            bootEmbeddedAndLoad(forceRestartEmbedded);
+        } else {
+            bootEpoch.incrementAndGet();
+            currentServerUrl = remoteServerUrl;
+            loadServerUrl(currentServerUrl);
+        }
+    }
+
+    private void bootEmbeddedAndLoad(boolean forceRestart) {
+        final int epoch = bootEpoch.incrementAndGet();
+        showBootingSplash();
+
+        Intent svc = new Intent(this, StudioServerService.class);
+        svc.setAction(forceRestart ? StudioServerService.ACTION_RESTART : StudioServerService.ACTION_START);
+        svc.putExtra(StudioServerService.EXTRA_HOST, embeddedLan ? "0.0.0.0" : "127.0.0.1");
+        svc.putExtra(StudioServerService.EXTRA_PORT, EMBEDDED_PORT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(svc);
+        } else {
+            startService(svc);
+        }
+
+        new Thread(() -> {
+            long deadline = System.currentTimeMillis() + 60000L;
+            while (System.currentTimeMillis() < deadline) {
+                if (epoch != bootEpoch.get() || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                String st = StudioServerService.getState();
+                if (StudioServerService.STATE_ERROR.equals(st)) {
+                    String err = StudioServerService.getLastError();
+                    runOnUiThread(() -> {
+                        if (epoch == bootEpoch.get()) showEmbeddedErrorPage(err);
+                    });
+                    return;
+                }
+                if (checkHealthOk(EMBEDDED_URL)) {
+                    runOnUiThread(() -> {
+                        if (epoch == bootEpoch.get()) loadServerUrl(EMBEDDED_URL);
+                    });
+                    return;
+                }
+                try {
+                    Thread.sleep(300L);
+                } catch (InterruptedException ignored) {
+                    return;
+                }
+            }
+            if (epoch == bootEpoch.get()) {
+                String err = StudioServerService.getLastError();
+                runOnUiThread(() -> showEmbeddedErrorPage(
+                        err != null && !err.isEmpty() ? err : "内置服务启动超时，请重试启动或切换为远程服务器。"
+                ));
+            }
+        }, "EmbeddedWaiter-" + epoch).start();
+    }
+
+    private void stopEmbeddedService() {
+        Intent svc = new Intent(this, StudioServerService.class);
+        svc.setAction(StudioServerService.ACTION_STOP);
+        startService(svc);
+    }
+
+    private static boolean checkHealthOk(String baseUrl) {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(baseUrl + "/api/health");
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setConnectTimeout(1200);
+            conn.setReadTimeout(1200);
+            conn.setRequestMethod("GET");
+            return conn.getResponseCode() == 200;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 
@@ -168,15 +279,21 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                currentLoadedUrl = url != null ? url : "";
                 CookieManager.getInstance().flush();
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 super.onReceivedError(view, request, error);
-                if (request != null && request.isForMainFrame()) {
+                if (request != null && request.isForMainFrame() && !showingSplashOrError) {
                     CharSequence desc = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? error.getDescription() : "无法连接到服务器";
-                    showOfflinePage(desc != null ? desc.toString() : "无法连接到服务器");
+                    if (MODE_EMBEDDED.equals(currentMode)) {
+                        String svcErr = StudioServerService.getLastError();
+                        showEmbeddedErrorPage(svcErr != null && !svcErr.isEmpty() ? svcErr : String.valueOf(desc));
+                    } else {
+                        showOfflinePage(desc != null ? desc.toString() : "无法连接到服务器");
+                    }
                 }
             }
         });
@@ -184,7 +301,7 @@ public class MainActivity extends Activity {
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
-                if (newProgress >= 100) {
+                if (newProgress >= 100 || showingSplashOrError) {
                     progressBar.setVisibility(View.GONE);
                 } else {
                     progressBar.setVisibility(View.VISIBLE);
@@ -285,7 +402,7 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (!showingOfflinePage && webView.canGoBack()) {
+        if (!showingSplashOrError && webView.canGoBack()) {
             webView.goBack();
             return;
         }
@@ -294,7 +411,7 @@ public class MainActivity extends Activity {
             super.onBackPressed();
         } else {
             lastBackPressMs = now;
-            Toast.makeText(this, "再按一次返回键退出 Drawing Studio", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "再按一次返回键退出 Drawing Studio（服务保持运行）", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -306,6 +423,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        bootEpoch.incrementAndGet();
         if (webView != null) {
             webView.destroy();
         }
@@ -313,13 +431,58 @@ public class MainActivity extends Activity {
     }
 
     private void loadServerUrl(String url) {
-        showingOfflinePage = false;
+        showingSplashOrError = false;
         currentServerUrl = normalizeUrl(url);
         webView.loadUrl(currentServerUrl);
     }
 
+    private void showBootingSplash() {
+        showingSplashOrError = true;
+        currentLoadedUrl = "";
+        String html = "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
+                + "<style>"
+                + "body{margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#111827;color:#f3f4f6;display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box}"
+                + ".card{max-width:400px;width:100%;background:#1f2937;border:1px solid #374151;border-radius:16px;padding:24px;text-align:center;box-sizing:border-box}"
+                + ".spin{width:38px;height:38px;margin:0 auto 16px;border:3px solid #374151;border-top-color:#818cf8;border-radius:50%;animation:sp 0.8s linear infinite}"
+                + "@keyframes sp{to{transform:rotate(360deg)}}"
+                + "h2{margin:0 0 8px;font-size:19px}p{margin:6px 0;color:#9ca3af;font-size:13.5px;line-height:1.5}"
+                + ".btn{margin-top:16px;border:0;border-radius:10px;padding:10px 16px;background:#374151;color:#f9fafb;font-size:13px;cursor:pointer}"
+                + "</style></head><body><div class='card'>"
+                + "<div class='spin'></div>"
+                + "<h2>正在启动内置 Drawing Studio v" + APP_VERSION + "</h2>"
+                + "<p>首次启动需解压预置工作流与初始化本地 Python / SQLite 引擎，通常需要 3~8 秒...</p>"
+                + "<button class='btn' onclick='window.DrawingStudioAndroid.openServerSettings()'>切换远程服务器</button>"
+                + "</div></body></html>";
+        webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+    }
+
+    private void showEmbeddedErrorPage(String reason) {
+        showingSplashOrError = true;
+        currentLoadedUrl = "";
+        String safeReason = escapeHtml(reason);
+        String html = "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
+                + "<style>"
+                + "body{margin:0;padding:20px;font-family:system-ui,-apple-system,sans-serif;background:#111827;color:#f3f4f6;display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box}"
+                + ".card{max-width:460px;width:100%;background:#1f2937;border:1px solid #374151;border-radius:16px;padding:20px;box-sizing:border-box}"
+                + "h2{margin:0 0 8px;font-size:19px;color:#fca5a5}pre{background:#0f172a;border:1px solid #334155;border-radius:10px;padding:12px;color:#cbd5e1;font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto}"
+                + ".btns{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}"
+                + "button{flex:1;min-width:130px;border:0;border-radius:10px;padding:12px 14px;font-size:14px;font-weight:600;cursor:pointer}"
+                + ".primary{background:#6366f1;color:#fff}.secondary{background:#374151;color:#f9fafb}"
+                + "</style></head><body><div class='card'>"
+                + "<h2>内置后端未能就绪</h2>"
+                + "<pre>" + safeReason + "</pre>"
+                + "<div class='btns'>"
+                + "<button class='primary' onclick='window.DrawingStudioAndroid.restartEmbeddedServer()'>重试启动内置后端</button>"
+                + "<button class='secondary' onclick='window.DrawingStudioAndroid.openServerSettings()'>切换运行模式 / 服务器</button>"
+                + "</div></div></body></html>";
+        webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+    }
+
     private void showOfflinePage(String reason) {
-        showingOfflinePage = true;
+        showingSplashOrError = true;
+        currentLoadedUrl = "";
         String safeUrl = escapeHtml(currentServerUrl);
         String safeReason = escapeHtml(reason);
         String html = "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'/>"
@@ -329,80 +492,117 @@ public class MainActivity extends Activity {
                 + ".card{max-width:440px;width:100%;background:#1f2937;border:1px solid #374151;border-radius:16px;padding:22px;box-sizing:border-box}"
                 + "h2{margin:0 0 8px;font-size:20px}p{margin:8px 0;color:#d1d5db;font-size:14px;line-height:1.55}"
                 + "code{background:#0f172a;padding:2px 6px;border-radius:6px;font-size:12.5px;color:#93c5fd;word-break:break-all}"
-                + ".box{background:#0f172a;border:1px solid #334155;border-radius:10px;padding:12px;margin:14px 0;font-size:13px;color:#cbd5e1}"
                 + ".btns{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}"
                 + "button{flex:1;min-width:130px;border:0;border-radius:10px;padding:12px 14px;font-size:14px;font-weight:600;cursor:pointer}"
                 + ".primary{background:#6366f1;color:#fff}.secondary{background:#374151;color:#f9fafb}"
                 + "</style></head><body><div class='card'>"
-                + "<h2>未连接到 Drawing Studio 服务</h2>"
+                + "<h2>未连接到远程 Drawing Studio</h2>"
                 + "<p>目标地址：<code>" + safeUrl + "</code></p>"
                 + "<p>连接信息：" + safeReason + "</p>"
-                + "<div class='box'><strong>手机本地 Termux 用户：</strong><br/>请先切到 Termux 启动服务端，或点击桌面 Termux:Widget 图标：<br/><code>cd ~/drawing-studio && bash ops/start-termux.sh</code><br/><br/><strong>远程 Docker / VPS 用户：</strong><br/>点击下方「切换服务器」填写局域网 IP 或公网 HTTPS 域名。</div>"
                 + "<div class='btns'>"
                 + "<button class='primary' onclick='window.DrawingStudioAndroid.reloadServer()'>重新连接</button>"
-                + "<button class='secondary' onclick='window.DrawingStudioAndroid.openServerSettings()'>切换服务器</button>"
+                + "<button class='secondary' onclick='window.DrawingStudioAndroid.openServerSettings()'>切回内置后端或更换地址</button>"
                 + "</div></div></body></html>";
         webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
     }
 
     private void showServerDialog() {
+        ScrollView scroll = new ScrollView(this);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(18);
-        layout.setPadding(pad, dp(10), pad, dp(4));
+        layout.setPadding(pad, dp(10), pad, dp(8));
+        scroll.addView(layout);
 
-        TextView hint = new TextView(this);
-        hint.setText("填写 Drawing Studio 后端地址（支持本机 Termux、局域网 Docker 或远程 HTTPS 域名）：");
-        hint.setTextSize(13.5f);
-        layout.addView(hint);
+        RadioGroup modeGroup = new RadioGroup(this);
+        modeGroup.setOrientation(LinearLayout.VERTICAL);
+
+        RadioButton rbEmbedded = new RadioButton(this);
+        rbEmbedded.setText("内置全栈模式（推荐 · 手机独立运行，免 Termux）");
+        rbEmbedded.setId(View.generateViewId());
+
+        RadioButton rbRemote = new RadioButton(this);
+        rbRemote.setText("远程服务器模式（连接 Termux / Docker / VPS）");
+        rbRemote.setId(View.generateViewId());
+
+        modeGroup.addView(rbEmbedded);
+        modeGroup.addView(rbRemote);
+        layout.addView(modeGroup);
+
+        // Embedded section
+        LinearLayout embeddedBox = new LinearLayout(this);
+        embeddedBox.setOrientation(LinearLayout.VERTICAL);
+        embeddedBox.setPadding(dp(8), dp(8), dp(8), dp(4));
+
+        CheckBox lanCheck = new CheckBox(this);
+        lanCheck.setText("允许同局域网设备访问 (绑定 0.0.0.0:8790)");
+        lanCheck.setChecked(embeddedLan);
+        embeddedBox.addView(lanCheck);
+
+        TextView pwInfo = new TextView(this);
+        pwInfo.setTextSize(12.5f);
+        String pw = StudioServerService.getLocalPassword(this);
+        pwInfo.setText(pw.isEmpty() ? "本机初始密码将在首次启动内置后端后自动生成。" : "本机管理员初始密码：" + pw);
+        pwInfo.setPadding(0, dp(6), 0, dp(6));
+        embeddedBox.addView(pwInfo);
+
+        Button copyPwBtn = new Button(this);
+        copyPwBtn.setText("复制本机初始密码");
+        copyPwBtn.setAllCaps(false);
+        copyPwBtn.setEnabled(!pw.isEmpty());
+        copyPwBtn.setOnClickListener(v -> {
+            String curPw = StudioServerService.getLocalPassword(this);
+            if (!curPw.isEmpty()) {
+                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("Drawing Studio Password", curPw));
+                    Toast.makeText(this, "已复制管理员密码：" + curPw, Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+        embeddedBox.addView(copyPwBtn);
+
+        Button restartBtn = new Button(this);
+        restartBtn.setText("立即重启内置后端");
+        restartBtn.setAllCaps(false);
+        embeddedBox.addView(restartBtn);
+        layout.addView(embeddedBox);
+
+        // Remote section
+        LinearLayout remoteBox = new LinearLayout(this);
+        remoteBox.setOrientation(LinearLayout.VERTICAL);
+        remoteBox.setPadding(dp(8), dp(8), dp(8), dp(4));
 
         EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
         input.setSingleLine(true);
-        input.setHint("http://127.0.0.1:8790");
-        input.setText(currentServerUrl);
-        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        inputLp.topMargin = dp(10);
-        layout.addView(input, inputLp);
+        input.setHint("http://127.0.0.1:8790 或 https://...");
+        input.setText(remoteServerUrl);
+        remoteBox.addView(input);
 
-        Button localPreset = new Button(this);
-        localPreset.setText("填入本机 Termux 默认地址 (http://127.0.0.1:8790)");
-        localPreset.setAllCaps(false);
-        localPreset.setOnClickListener(v -> input.setText(DEFAULT_SERVER_URL));
-        layout.addView(localPreset);
+        Button termuxPreset = new Button(this);
+        termuxPreset.setText("填入本机 Termux 地址 (http://127.0.0.1:8790)");
+        termuxPreset.setAllCaps(false);
+        termuxPreset.setOnClickListener(v -> input.setText(EMBEDDED_URL));
+        remoteBox.addView(termuxPreset);
 
         List<String> history = loadServerHistory();
-        if (!history.isEmpty()) {
-            TextView histTitle = new TextView(this);
-            histTitle.setText("最近使用：");
-            histTitle.setTextSize(12.5f);
-            LinearLayout.LayoutParams htLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            htLp.topMargin = dp(8);
-            layout.addView(histTitle, htLp);
-
-            for (String item : history) {
-                if (DEFAULT_SERVER_URL.equals(item)) continue;
-                Button b = new Button(this);
-                b.setText(item);
-                b.setAllCaps(false);
-                b.setOnClickListener(v -> input.setText(item));
-                layout.addView(b);
-            }
+        for (String item : history) {
+            if (EMBEDDED_URL.equals(item)) continue;
+            Button b = new Button(this);
+            b.setText("历史：" + item);
+            b.setAllCaps(false);
+            b.setOnClickListener(v -> input.setText(item));
+            remoteBox.addView(b);
         }
 
         TextView probeStatus = new TextView(this);
         probeStatus.setTextSize(12.5f);
-        probeStatus.setPadding(0, dp(8), 0, 0);
-        layout.addView(probeStatus);
+        probeStatus.setPadding(0, dp(6), 0, dp(4));
+        remoteBox.addView(probeStatus);
 
         Button testBtn = new Button(this);
-        testBtn.setText("测试连接 (/api/health)");
+        testBtn.setText("测试远程连通 (/api/health)");
         testBtn.setAllCaps(false);
         testBtn.setOnClickListener(v -> {
             String candidate = normalizeUrl(input.getText().toString());
@@ -412,20 +612,61 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> probeStatus.setText(result));
             }).start();
         });
-        layout.addView(testBtn);
+        remoteBox.addView(testBtn);
+        layout.addView(remoteBox);
 
-        new AlertDialog.Builder(this)
-                .setTitle("服务器设置 · Drawing Studio v" + APP_VERSION)
-                .setView(layout)
-                .setPositiveButton("连接此服务器", (dialog, which) -> {
-                    String next = normalizeUrl(input.getText().toString());
-                    saveServerSelection(next);
-                    loadServerUrl(next);
+        Runnable syncVisibility = () -> {
+            boolean isEmb = rbEmbedded.isChecked();
+            embeddedBox.setVisibility(isEmb ? View.VISIBLE : View.GONE);
+            remoteBox.setVisibility(isEmb ? View.GONE : View.VISIBLE);
+        };
+        if (MODE_REMOTE.equals(currentMode)) {
+            rbRemote.setChecked(true);
+        } else {
+            rbEmbedded.setChecked(true);
+        }
+        syncVisibility.run();
+        modeGroup.setOnCheckedChangeListener((g, id) -> syncVisibility.run());
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("运行模式与服务器 · Drawing Studio v" + APP_VERSION)
+                .setView(scroll)
+                .setPositiveButton("保存并应用", (d, w) -> {
+                    if (rbEmbedded.isChecked()) {
+                        boolean prevLan = embeddedLan;
+                        String prevMode = currentMode;
+                        currentMode = MODE_EMBEDDED;
+                        embeddedLan = lanCheck.isChecked();
+                        prefs.edit()
+                                .putString(KEY_MODE, MODE_EMBEDDED)
+                                .putBoolean(KEY_EMBEDDED_LAN, embeddedLan)
+                                .apply();
+                        boolean needRestart = !MODE_EMBEDDED.equals(prevMode) || prevLan != embeddedLan;
+                        applyActiveMode(needRestart);
+                    } else {
+                        String nextUrl = normalizeUrl(input.getText().toString());
+                        currentMode = MODE_REMOTE;
+                        remoteServerUrl = nextUrl;
+                        saveRemoteSelection(nextUrl);
+                        stopEmbeddedService();
+                        applyActiveMode(false);
+                    }
                 })
-                .setNegativeButton("取消", (dialog, which) -> {
-                    prefs.edit().putBoolean(KEY_CONFIGURED, true).apply();
-                })
-                .show();
+                .setNegativeButton("取消", null)
+                .create();
+
+        restartBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            currentMode = MODE_EMBEDDED;
+            embeddedLan = lanCheck.isChecked();
+            prefs.edit()
+                    .putString(KEY_MODE, MODE_EMBEDDED)
+                    .putBoolean(KEY_EMBEDDED_LAN, embeddedLan)
+                    .apply();
+            applyActiveMode(true);
+        });
+
+        dialog.show();
     }
 
     private String probeServerHealth(String baseUrl) {
@@ -451,7 +692,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void saveServerSelection(String url) {
+    private void saveRemoteSelection(String url) {
         List<String> list = loadServerHistory();
         list.remove(url);
         list.add(0, url);
@@ -461,9 +702,9 @@ public class MainActivity extends Activity {
         JSONArray arr = new JSONArray();
         for (String item : list) arr.put(item);
         prefs.edit()
+                .putString(KEY_MODE, MODE_REMOTE)
                 .putString(KEY_SERVER_URL, url)
                 .putString(KEY_HISTORY, arr.toString())
-                .putBoolean(KEY_CONFIGURED, true)
                 .apply();
     }
 
@@ -490,9 +731,19 @@ public class MainActivity extends Activity {
                 || (("127.0.0.1".equals(uHost) || "localhost".equals(uHost))
                 && ("127.0.0.1".equals(sHost) || "localhost".equals(sHost)));
         if (!sameHost) return false;
-        int uPort = effectivePort(uri);
-        int sPort = effectivePort(server);
-        return uPort == sPort;
+        return effectivePort(uri) == effectivePort(server);
+    }
+
+    private static boolean isLocalLoopbackUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) return false;
+        try {
+            Uri u = Uri.parse(rawUrl);
+            String host = u.getHost();
+            return ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
+                    && effectivePort(u) == EMBEDDED_PORT;
+        } catch (Exception ex) {
+            return false;
+        }
     }
 
     private static int effectivePort(Uri uri) {
@@ -503,14 +754,14 @@ public class MainActivity extends Activity {
 
     private static String normalizeUrl(String raw) {
         String s = raw == null ? "" : raw.trim();
-        if (s.isEmpty()) return DEFAULT_SERVER_URL;
+        if (s.isEmpty()) return EMBEDDED_URL;
         if (!s.startsWith("http://") && !s.startsWith("https://")) {
             s = "http://" + s;
         }
         while (s.endsWith("/")) {
             s = s.substring(0, s.length() - 1);
         }
-        return s.isEmpty() ? DEFAULT_SERVER_URL : s;
+        return s.isEmpty() ? EMBEDDED_URL : s;
     }
 
     private static String sanitizeFilename(String name) {
@@ -595,13 +846,39 @@ public class MainActivity extends Activity {
 
     private class AndroidBridge {
         @JavascriptInterface
+        public String getMode() {
+            return currentMode;
+        }
+
+        @JavascriptInterface
+        public String getLocalAdminPassword() {
+            if (!MODE_EMBEDDED.equals(currentMode)) return "";
+            if (!isLocalLoopbackUrl(currentLoadedUrl)) return "";
+            return StudioServerService.getLocalPassword(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void restartEmbeddedServer() {
+            runOnUiThread(() -> {
+                currentMode = MODE_EMBEDDED;
+                applyActiveMode(true);
+            });
+        }
+
+        @JavascriptInterface
         public void openServerSettings() {
             runOnUiThread(MainActivity.this::showServerDialog);
         }
 
         @JavascriptInterface
         public void reloadServer() {
-            runOnUiThread(() -> loadServerUrl(currentServerUrl));
+            runOnUiThread(() -> {
+                if (MODE_EMBEDDED.equals(currentMode)) {
+                    applyActiveMode(false);
+                } else {
+                    loadServerUrl(currentServerUrl);
+                }
+            });
         }
 
         @JavascriptInterface

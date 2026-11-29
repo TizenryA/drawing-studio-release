@@ -1,12 +1,16 @@
-# Drawing Studio (`v1.0.45`) 源码与架构交接文档
+# Drawing Studio (`v1.0.46`) 源码与架构交接文档
 
-本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.0.45` 干净公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
+本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.0.46` 干净公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
 
 ---
 
 ## 1. 版本基线与演进历史
 
-- **源码基线版本**：`1.0.45`（`backend/main.py` 中的 `FastAPI(..., version='1.0.45')`、`GET /api/health` 返回 `{"ok": true, "version": "1.0.45"}`、`web/package.json` 版本号 `1.0.45`、`android/app/build.gradle` `versionName "1.0.45"`）。
+- **源码基线版本**：`1.0.46`（`backend/main.py` 中的 `FastAPI(..., version='1.0.46')`、`GET /api/health` 返回 `{"ok": true, "version": "1.0.46"}`、`web/package.json` 版本号 `1.0.46`、`android/app/build.gradle` `versionName "1.0.46"`）。
+- **`1.0.45` → `1.0.46` 核心变更**：
+  - **一体化独立全栈 Android APK（Chaquopy 17.2.0 + 前台服务）**：在 `android/` 集成 Python 3.12 + 纯 Python `pydantic==1.10.27` + `fastapi==0.115.14` + `uvicorn==0.34.0` + `Pillow==11.0.0`、`StudioServerService`（Android 前台服务保活、初次启动自动解压 `web/dist/` 并向 `DATA/workflows/` 种子预置 30 个公开工作流）与 `android/app/src/main/python/android_server.py`（后台线程启动 + `MediaMetadataRetriever` 视频缩略图与抽帧原生桥接）。`backend/main.py` 与 `backend/runtime.py` 支持 `DRAWING_ROOT` / `DRAWING_WEB_DIST` 环境变量及 `.webmanifest` MIME 映射，`backend/gallery.py` 支持无 `ffmpeg` 环境预览钩子与兜底缩略图；`MainActivity.java` 默认内置全栈模式（含局域网开关、本机初始密码一键填入、模式切换与外置浏览器 OAuth）。
+  - **Termux 纯 Python 极速安装与一键脚本**：`requirements-termux.txt` 固定纯 Python `pydantic==1.10.27` 彻底绕过 Rust/`pydantic-core` 编译；新增 `ops/termux-oneclick.sh`（支持 `curl ... | bash` 全自动部署）与仓库/压缩包根目录 `run-termux.sh` + 独立中文说明 `.txt`。
+  - **回归测试**：新增 `backend/test_android_embedded.py` 验证后台线程 Uvicorn 启动、工作流首次种子注入防覆盖与 `Gallery.video_preview` 无 ffmpeg 兜底逻辑。
 - **`1.0.44` → `1.0.45` 核心变更**：
   - **动态 Colab 多账号槽位管理**：在 `backend/oauth_flow.py` 与 `backend/main.py` 移除历史硬编码账号限制，新增 `GET/POST /api/oauth/colab/accounts`、`DELETE /api/oauth/colab/accounts/{account_id}`、`POST /api/oauth/colab/active`（同时兼容历史 `colab-account3.json` 文件）；修复 `start_runtime()` 并发 409 冲突前过早覆盖 `active_colab_account` 的竞态缺陷；在 `web/src/components/OAuthPanel.jsx`、`web/src/pages/Machine.jsx` 与 `demoApi.js` 实现槽位增删切换 UI 与离线模拟。
   - **原生自动排队抢卡与显存安全降级策略**：在 `backend/runtime.py` 引入 `waiting_for_capacity` 运行时态、`normalize_start_policy()`、`GPU_VRAM_GB`（含 `G4: 96`）显存映射、`single`（严格单卡不降级）与 `fallback`（按候选序 + `min_vram_gb` 下限轮询）策略；每轮探测前向 Colab `/tun/m/assignments` 核对远端活跃实例防重开孤儿；`DRAWING_CAPACITY_MAX_RETRIES` 默认保持 `0` 关闭，遇到 401/403/429 或配额耗尽立即终止；`idle_watchdog_tick` 跳过 `waiting_for_capacity`；`stop()` 支持秒级唤醒终止队列。前端 `Machine.jsx` 与 `machineState.js` 增加策略选择、倒计时横幅与「停止抢卡」按钮。
@@ -141,8 +145,8 @@
 | [ops/install_frame_interpolation.py](./ops/install_frame_interpolation.py) | 在就绪 GPU 上在线安装 `ComfyUI-Frame-Interpolation` 并重启 ComfyUI |
 | [ops/h3_gpu_control.py](./ops/h3_gpu_control.py) | 容器内通过 stdin 向运行中 Colab GPU 内核发送受控诊断代码 |
 | [ops/backup.sh](./ops/backup.sh) | 使用 SQLite Online Backup API 安全备份数据库、配置与工作流 |
-| [ops/install-termux.sh](./ops/install-termux.sh) & [ops/start-termux.sh](./ops/start-termux.sh) | Android Termux 原生环境安装器（复用 `python-pillow` + `requirements-termux.txt`）、唤醒锁启动与桌面 Widget 启动脚本 |
-| [android/](./android/README.md) | 独立 Android WebView 原生壳工程（`com.tizenry.drawingstudio`），含服务器切换器、外置 OAuth 跳转与 `MediaStore.Downloads` 分片保存桥 |
+| [ops/install-termux.sh](./ops/install-termux.sh) & [ops/termux-oneclick.sh](./ops/termux-oneclick.sh) | Android Termux 纯 Python 环境安装器、一行命令全自动部署启动脚本、唤醒锁与桌面 Widget 脚本 |
+| [android/](./android/README.md) | 一体化全栈 Android APK 工程（`com.tizenry.drawingstudio`，Chaquopy Python 3.12 + FastAPI + React + 前台保活服务 + 原生下载/OAuth 桥） |
 
 ---
 
@@ -232,7 +236,7 @@ STUDIO_DIR=/opt/drawing-studio bash ops/backup.sh
    - 先运行 `ops/backup.sh` 完成在线备份。
    - 执行 `docker compose build && docker compose up -d`。
 3. **上线后验收**：
-   - 验证 `GET /api/health` 返回 `{"ok": true, "version": "1.0.45"}`。
+   - 验证 `GET /api/health` 返回 `{"ok": true, "version": "1.0.46"}`。
    - 验证登录态、`/api/runtime` 状态接管、`GET /api/gallery?page=1&limit=12` 列表及视频播放（206 Range）。
 4. **回滚方法**：
    - 若需回滚，先在无活跃任务时停止容器，切回旧镜像版本并恢复升级前备份的 `data/` 与 `compose.yaml`，再启动容器。

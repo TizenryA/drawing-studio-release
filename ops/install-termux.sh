@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
 
-VERSION="1.0.45"
+VERSION="1.0.46"
 VENV_DIR="$PROJECT_DIR/.venv"
 DEPS_STAMP="$VENV_DIR/.deps-termux-${VERSION}"
 INSTALL_WIDGET=0
@@ -37,11 +37,9 @@ if [ ! -f "$PROJECT_DIR/web/dist/index.html" ]; then
 fi
 
 if command -v pkg >/dev/null 2>&1; then
-  echo "[Termux] Updating pkg repositories and installing system packages..."
+  echo "[Termux] Installing prebuilt Termux packages (python, pillow, ffmpeg, curl)..."
   pkg update -y
-  pkg install -y python python-pip python-pillow ffmpeg openssl git curl
-  # Try optional Termux binary wheel package for pydantic-core if present
-  pkg install -y python-pydantic-core >/dev/null 2>&1 || true
+  pkg install -y python python-pip python-pillow ffmpeg openssl curl unzip
 else
   echo "[Hint] 'pkg' command not found (non-Termux environment). Checking python3..."
 fi
@@ -71,19 +69,11 @@ fi
 
 if ! "$VENV_DIR/bin/python" -c "import PIL" >/dev/null 2>&1; then
   echo "[Setup] PIL not inherited from system-site-packages; installing Pillow..."
-  "$VENV_DIR/bin/pip" install "Pillow>=11,<13"
+  "$VENV_DIR/bin/pip" install --prefer-binary "Pillow>=11,<13"
 fi
 
-echo "[Setup] Installing Python runtime dependencies (requirements-termux.txt)..."
-if ! "$VENV_DIR/bin/pip" install -r "$PROJECT_DIR/requirements-termux.txt"; then
-  if command -v pkg >/dev/null 2>&1; then
-    echo "[Retry] Pip build failed (likely pydantic-core). Installing Rust toolchain in Termux and retrying..."
-    pkg install -y rust binutils clang >/dev/null 2>&1 || pkg install -y rust binutils
-    "$VENV_DIR/bin/pip" install -r "$PROJECT_DIR/requirements-termux.txt"
-  else
-    exit 1
-  fi
-fi
+echo "[Setup] Installing pure-Python backend runtime dependencies (no Rust compile)..."
+"$VENV_DIR/bin/pip" install --prefer-binary -r "$PROJECT_DIR/requirements-termux.txt"
 
 touch "$DEPS_STAMP"
 mkdir -p "$PROJECT_DIR/data" "$PROJECT_DIR/config/private"
@@ -104,10 +94,8 @@ fi
 echo ""
 echo "============================================================"
 echo "  [Done] Drawing Studio v${VERSION} Termux setup complete!"
-echo "  Start server : bash ops/start-termux.sh"
-echo "  LAN access   : bash ops/start-termux.sh --lan"
+echo "  Quick Start  : bash run-termux.sh (or bash ops/start-termux.sh)"
+echo "  LAN Access   : bash ops/start-termux.sh --lan"
 echo "  Web UI URL   : http://127.0.0.1:8790"
 echo "  Password file: $PROJECT_DIR/data/admin-password"
-echo "  Tip: Allow unrestricted battery usage for Termux to keep"
-echo "       tasks & auto-queue GPU retry running in the background."
 echo "============================================================"

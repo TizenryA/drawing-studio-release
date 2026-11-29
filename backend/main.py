@@ -24,8 +24,9 @@ from .gallery import Gallery, normalize_project_name, record_project
 
 mimetypes.add_type('image/webp', '.webp')
 mimetypes.add_type('video/webm', '.webm')
+mimetypes.add_type('application/manifest+json', '.webmanifest')
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(os.environ.get('DRAWING_ROOT', str(Path(__file__).resolve().parent.parent)))
 DATA = Path(os.environ.get('DRAWING_DATA', str(ROOT / 'data')))
 DATA.mkdir(parents=True, exist_ok=True)
 db = Database(DATA / 'studio.sqlite3')
@@ -114,7 +115,7 @@ async def lifespan(app):
         task.cancel()
 
 
-app = FastAPI(title='Drawing Studio', version='1.0.45', lifespan=lifespan)
+app = FastAPI(title='Drawing Studio', version='1.0.46', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -152,7 +153,7 @@ async def runtime_error(request, exc):
 
 @app.get('/api/health')
 async def health():
-    return {'ok': True, 'version': '1.0.45'}
+    return {'ok': True, 'version': '1.0.46'}
 
 
 @app.get('/api/auth/status')
@@ -1439,7 +1440,7 @@ async def comfy_websocket(websocket: WebSocket):
     await comfy.websocket_proxy(websocket)
 
 
-DIST = ROOT / 'web' / 'dist'
+DIST = Path(os.environ.get('DRAWING_WEB_DIST', str(ROOT / 'web' / 'dist')))
 if DIST.is_dir():
     from starlette.middleware.base import BaseHTTPMiddleware
     class NoCacheStaticMiddleware(BaseHTTPMiddleware):

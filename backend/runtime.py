@@ -19,7 +19,7 @@ from urllib.parse import quote, urlencode
 import httpx
 from websockets.asyncio.client import connect
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(os.environ.get('DRAWING_ROOT', str(Path(__file__).resolve().parent.parent)))
 TUNNEL = 'https://colab.research.google.com'
 log = logging.getLogger(__name__)
 

@@ -255,6 +255,14 @@ class Gallery:
                 raise RuntimeError('未能从视频中提取到有效帧')
             return destination
         except FileNotFoundError as exc:
+            hook = getattr(Gallery, '_android_extract_frame_hook', None)
+            if hook is not None:
+                try:
+                    if hook(source, destination, position):
+                        if destination.is_file() and destination.stat().st_size > 0:
+                            return destination
+                except Exception:
+                    pass
             destination.unlink(missing_ok=True)
             raise RuntimeError('抽取视频帧需要 ffmpeg，请安装后重试') from exc
         except subprocess.SubprocessError as exc:
@@ -366,6 +374,23 @@ class Gallery:
             tmp.replace(thumbnail)
             return int(stream['width']), int(stream['height']), float(info.get('format', {}).get('duration') or 0)
         except FileNotFoundError as exc:
+            if os.environ.get('DRAWING_ALLOW_FALLBACK_VIDEO_PREVIEW') == '1':
+                hook = getattr(Gallery, '_android_video_preview_hook', None)
+                if hook is not None:
+                    try:
+                        res = hook(source, tmp)
+                        if res is not None and tmp.is_file() and tmp.stat().st_size > 0:
+                            tmp.replace(thumbnail)
+                            return res
+                    except Exception:
+                        tmp.unlink(missing_ok=True)
+                try:
+                    img = Image.new('RGB', (512, 320), (24, 32, 48))
+                    img.save(tmp, format='WEBP', quality=82)
+                    tmp.replace(thumbnail)
+                    return 0, 0, 0.0
+                except Exception:
+                    tmp.unlink(missing_ok=True)
             tmp.unlink(missing_ok=True)
             raise RuntimeError('视频归档需要 ffmpeg 与 ffprobe，请安装后重试') from exc
         except (subprocess.SubprocessError, ValueError, KeyError, IndexError) as exc:

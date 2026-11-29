@@ -15,6 +15,9 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+android/app/src/main/python/backend/
+android/app/src/main/python/colab/
+android/app/src/main/assets/studio/
 *.jks
 *.keystore
 keystore.env
