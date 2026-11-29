@@ -39,12 +39,58 @@ export async function upload(file) {
   }
   const body=new FormData();body.append('file',file);return api('/api/uploads',{method:'POST',body});
 }
-export async function download(path,name) {
+function readBlobAsBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('读取下载文件数据失败'));
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function saveBlobDownload(blob, name = 'drawing-studio.png') {
+  const filename = name || 'drawing-studio.png';
+  const bridge = typeof window !== 'undefined' ? window.DrawingStudioAndroid : null;
+  if (bridge && typeof bridge.saveBase64File === 'function') {
+    const base64 = await readBlobAsBase64(blob);
+    const mimeType = blob.type || 'application/octet-stream';
+    const chunkSize = 262144;
+    if (base64.length > chunkSize && typeof bridge.beginSaveFile === 'function' && typeof bridge.appendSaveFileChunk === 'function' && typeof bridge.finishSaveFile === 'function') {
+      const transferId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const ok = bridge.beginSaveFile(transferId, filename, mimeType);
+      if (ok !== false) {
+        for (let i = 0; i < base64.length; i += chunkSize) {
+          bridge.appendSaveFileChunk(transferId, base64.slice(i, i + chunkSize));
+        }
+        bridge.finishSaveFile(transferId);
+        return;
+      }
+    }
+    bridge.saveBase64File(base64, filename, mimeType);
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+export async function download(path, name) {
   if (__DEMO_MODE__) {
     const m = await import('./demoApi.js');
-    return m.demoDownload(path,name);
+    return m.demoDownload(path, name);
   }
-  const response=await fetch(path,{credentials:'include'});
-  if(!response.ok){let detail;try{detail=(await response.json()).detail;}catch{}throw new Error(detail||`下载失败（HTTP ${response.status}）`);}
-  const url=URL.createObjectURL(await response.blob());const a=document.createElement('a');a.href=url;a.download=name||'drawing-studio.png';a.click();setTimeout(()=>URL.revokeObjectURL(url),10000);
+  const response = await fetch(path, { credentials: 'include' });
+  if (!response.ok) {
+    let detail;
+    try { detail = (await response.json()).detail; } catch {}
+    throw new Error(detail || `下载失败（HTTP ${response.status}）`);
+  }
+  await saveBlobDownload(await response.blob(), name || 'drawing-studio.png');
 }

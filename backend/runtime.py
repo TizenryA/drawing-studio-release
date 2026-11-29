@@ -7,6 +7,8 @@ import json
 import logging
 import math
 import os
+import random
+import re
 import struct
 import time
 import uuid
@@ -21,9 +23,214 @@ ROOT = Path(__file__).resolve().parent.parent
 TUNNEL = 'https://colab.research.google.com'
 log = logging.getLogger(__name__)
 
+DEFAULT_COLAB_ACCOUNT_ID = 'default'
+COLAB_ACCOUNT_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$')
+
+GPU_VRAM_GB = {
+    'G4': 96,
+    'H100': 80,
+    'A100_80GB': 80,
+    'A100': 40,
+    'L4': 24,
+    'V100': 16,
+    'T4': 16,
+}
+DEFAULT_GPU_FALLBACK_ORDER = ('G4', 'H100', 'A100', 'L4', 'T4')
+_ACTIVE_RUNTIME_STATES = {
+    'allocating', 'waiting_for_capacity', 'bootstrapping', 'syncing',
+    'starting', 'starting_comfy', 'ready', 'stopping', 'allocation_unknown',
+}
+_HARD_QUOTA_OUTCOMES = {
+    2, 3, 5,
+    'OUTCOME_QUOTA_EXCEEDED_USAGE_TIME',
+    'OUTCOME_QUOTA_DENIED_SUBSCRIPTION_TIER',
+    'OUTCOME_DENYLISTED',
+}
+_CAPACITY_OUTCOMES = {
+    1,
+    'OUTCOME_QUOTA_DENIED_REQUESTED_VARIANTS',
+    'NO_RUNTIMES',
+    'NO_BACKENDS',
+    'CAPACITY_UNAVAILABLE',
+    'UNAVAILABLE',
+}
+
+
+def normalize_colab_account_id(account_id: str | None) -> str:
+    value = str(account_id or '').strip()
+    if not value or value == DEFAULT_COLAB_ACCOUNT_ID:
+        return DEFAULT_COLAB_ACCOUNT_ID
+    if not COLAB_ACCOUNT_ID_RE.fullmatch(value):
+        raise ValueError('账号 ID 仅支持字母、数字、下划线或短横线（1-48 字符）')
+    return value
+
+
+def _parse_fallback_gpus(raw, primary_gpu: str) -> list[str]:
+    if raw is None:
+        seq = list(DEFAULT_GPU_FALLBACK_ORDER)
+    elif isinstance(raw, str):
+        seq = [x.strip() for x in raw.split(',') if x.strip()]
+    elif isinstance(raw, (list, tuple)):
+        seq = [str(x).strip() for x in raw if str(x).strip()]
+    else:
+        raise ValueError('fallback_gpus 须为 GPU 型号列表')
+    candidates = []
+    seen = set()
+    for item in [primary_gpu, *seq]:
+        up = str(item or '').strip().upper()
+        if not up or up == 'CPU' or up in seen:
+            continue
+        seen.add(up)
+        candidates.append(up)
+    return candidates
+
+
+def normalize_start_policy(
+    gpu='G4',
+    *,
+    gpu_strategy='single',
+    fallback_gpus=None,
+    min_vram_gb=0,
+    auto_retry=None,
+    max_retries=None,
+    retry_interval=None,
+    min_retry_interval: float = 15.0,
+) -> dict:
+    primary_gpu = str(gpu or 'G4').strip().upper() or 'G4'
+    strategy = str(gpu_strategy or 'single').strip().lower()
+    if strategy not in {'single', 'fallback'}:
+        raise ValueError('gpu_strategy 仅支持 single 或 fallback')
+    if primary_gpu == 'CPU':
+        strategy = 'single'
+
+    if min_vram_gb in (None, ''):
+        vram_req = 0.0
+    elif isinstance(min_vram_gb, bool):
+        raise ValueError('min_vram_gb 须为非负数字')
+    else:
+        try:
+            vram_req = float(min_vram_gb)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('min_vram_gb 须为非负数字') from exc
+        if not math.isfinite(vram_req) or vram_req < 0:
+            raise ValueError('min_vram_gb 须为非负数字')
+
+    env_max_raw = os.environ.get('DRAWING_CAPACITY_MAX_RETRIES')
+    try:
+        env_max = max(0, int(env_max_raw)) if env_max_raw not in (None, '') else 0
+    except ValueError:
+        env_max = 0
+
+    if auto_retry is False:
+        retries = 0
+    elif max_retries not in (None, ''):
+        if isinstance(max_retries, bool):
+            raise ValueError('max_retries 须为非负整数')
+        try:
+            retries = int(max_retries)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('max_retries 须为非负整数') from exc
+        if retries < 0 or retries > 120:
+            raise ValueError('max_retries 须在 0 到 120 之间')
+    elif auto_retry is True:
+        retries = env_max if env_max > 0 else 20
+    else:
+        retries = env_max
+
+    if retry_interval in (None, ''):
+        env_int_raw = os.environ.get('DRAWING_CAPACITY_RETRY_INTERVAL', '30')
+        try:
+            raw_interval = float(env_int_raw)
+        except ValueError:
+            raw_interval = 30.0
+    elif isinstance(retry_interval, bool):
+        raise ValueError('retry_interval 须为数字')
+    else:
+        try:
+            raw_interval = float(retry_interval)
+        except (TypeError, ValueError) as exc:
+            raise ValueError('retry_interval 须为数字') from exc
+        if not math.isfinite(raw_interval) or raw_interval < 0:
+            raise ValueError('retry_interval 须为非负数字')
+
+    floor_interval = max(0.0, float(min_retry_interval))
+    interval = max(floor_interval, min(300.0, raw_interval))
+
+    if primary_gpu == 'CPU':
+        candidates = ['CPU']
+    elif strategy == 'single':
+        candidates = [primary_gpu]
+    else:
+        candidates = _parse_fallback_gpus(fallback_gpus, primary_gpu) or [primary_gpu]
+
+    return {
+        'gpu': primary_gpu,
+        'gpu_strategy': strategy,
+        'candidate_gpus': candidates,
+        'min_vram_gb': vram_req,
+        'auto_retry': retries > 0,
+        'retry_max': retries,
+        'retry_interval': interval,
+    }
+
 
 class AdapterError(RuntimeError):
     pass
+
+
+class TunnelRequestError(AdapterError):
+    def __init__(self, message: str, *, status_code: int | None = None, payload=None, kind: str = 'unknown'):
+        super().__init__(message)
+        self.status_code = status_code
+        self.payload = payload
+        self.kind = kind
+
+
+def _strip_xssi(text: str):
+    if text.startswith(")]}'"):
+        text = text.split('\n', 1)[-1]
+    return text
+
+
+def _parse_json_safe(text: str):
+    cleaned = _strip_xssi(str(text or '')).strip()
+    if not cleaned:
+        return None
+    try:
+        return json.loads(cleaned)
+    except ValueError:
+        return None
+
+
+def _classify_assign_payload(payload, *, is_post: bool = False) -> TunnelRequestError:
+    if isinstance(payload, dict):
+        outcome = payload.get('outcome')
+        parts = [str(payload.get(k) or '') for k in ('outcome', 'error', 'reason', 'message', 'status', 'detail')]
+        diag = ' '.join(p for p in parts if p).upper()
+        if outcome in _HARD_QUOTA_OUTCOMES or any(tok in diag for tok in ('DENYLIST', 'SUBSCRIPTION', 'QUOTA_EXCEEDED', 'EXCEEDED_USAGE')):
+            return TunnelRequestError(f'Colab 账号配额或权限受限（{outcome or diag}）', payload=payload, kind='quota')
+        if outcome in _CAPACITY_OUTCOMES or any(tok in diag for tok in ('NO_RUNTIMES', 'NO_BACKENDS', 'CAPACITY', 'UNAVAILABLE', 'REQUESTED_VARIANTS')):
+            return TunnelRequestError(f'当前规格暂无空闲算力（{outcome or diag}）', payload=payload, kind='capacity')
+    if is_post:
+        return TunnelRequestError('Colab 未返回可用实例连接信息，可能暂无空闲算力', payload=payload, kind='capacity')
+    return TunnelRequestError('Colab未返回分配确认令牌', payload=payload, kind='http')
+
+
+def _classify_http_error(status_code: int, text: str) -> TunnelRequestError:
+    parsed = _parse_json_safe(text)
+    if status_code in (401, 403):
+        return TunnelRequestError(f'Colab 授权失效或无权限（HTTP {status_code}）', status_code=status_code, payload=parsed, kind='auth')
+    if status_code == 429:
+        return TunnelRequestError('Colab 请求频率受限（HTTP 429），已中止以保护账号', status_code=status_code, payload=parsed, kind='rate_limit')
+    if status_code in (412, 502, 503, 504):
+        diag_parts = [str(text or '')]
+        if isinstance(parsed, dict):
+            diag_parts.extend(str(parsed.get(k) or '') for k in ('outcome', 'error', 'reason', 'message', 'detail'))
+        diag = ' '.join(diag_parts).upper()
+        if any(tok in diag for tok in ('DENYLIST', 'SUBSCRIPTION', 'QUOTA_EXCEEDED', 'EXCEEDED_USAGE')):
+            return TunnelRequestError(f'Colab 账号配额或权限受限（HTTP {status_code}）', status_code=status_code, payload=parsed, kind='quota')
+        return TunnelRequestError(f'Colab 隧道暂不可用或无空闲算力（HTTP {status_code}）', status_code=status_code, payload=parsed, kind='capacity')
+    return TunnelRequestError(f'Colab隧道请求失败（HTTP {status_code}）', status_code=status_code, payload=parsed, kind='http')
 
 
 def private_json(path: Path, value):
@@ -43,28 +250,92 @@ def private_json(path: Path, value):
 
 class OAuth:
     """Refresh a project-private COPY; never write back to the source application."""
-    def __init__(self, settings, purpose):
+    def __init__(self, settings, purpose, account_id: str | None = None):
         self.settings, self.purpose = settings, purpose
+        self.account_id = normalize_colab_account_id(account_id) if purpose == 'colab' and account_id else None
         self.lock = asyncio.Lock()
 
-    @property
-    def path(self):
+    def _base_path(self) -> Path:
         return Path(os.environ.get('DRAWING_' + self.purpose.upper() + '_CREDENTIALS')
                     or self.settings().get(self.purpose + '_credentials_file')
                     or ROOT / 'config' / 'private' / (self.purpose + '.json')).expanduser()
 
-    def credential(self):
+    def path_for(self, account_id: str | None = None) -> Path:
+        base = self._base_path()
+        if self.purpose != 'colab':
+            return base
+        aid = normalize_colab_account_id(account_id)
+        if aid == DEFAULT_COLAB_ACCOUNT_ID:
+            return base
+        return base.parent / f'colab-{aid}.json'
+
+    @property
+    def active_account_id(self) -> str:
+        if self.purpose != 'colab':
+            return DEFAULT_COLAB_ACCOUNT_ID
+        if self.account_id:
+            return self.account_id
+        raw = (self.settings() or {}).get('active_colab_account')
         try:
-            result = json.loads(self.path.read_text())
+            return normalize_colab_account_id(raw)
+        except ValueError:
+            return DEFAULT_COLAB_ACCOUNT_ID
+
+    @property
+    def path(self):
+        if self.purpose != 'colab':
+            return self._base_path()
+        return self.path_for(self.active_account_id)
+
+    def for_account(self, account_id: str | None = None) -> 'OAuth':
+        if self.purpose != 'colab':
+            return self
+        aid = normalize_colab_account_id(account_id) if account_id is not None else self.active_account_id
+        if aid == self.active_account_id and self.account_id == aid:
+            return self
+        return OAuth(self.settings, 'colab', account_id=aid)
+
+    def list_colab_account_ids(self) -> list[str]:
+        ids = [DEFAULT_COLAB_ACCOUNT_ID]
+        configured_meta = (self.settings() or {}).get('colab_accounts') or []
+        if isinstance(configured_meta, list):
+            for item in configured_meta:
+                if isinstance(item, dict) and item.get('id'):
+                    try:
+                        aid = normalize_colab_account_id(item['id'])
+                    except ValueError:
+                        continue
+                    if aid not in ids:
+                        ids.append(aid)
+        base = self._base_path()
+        if base.parent.is_dir():
+            for p in sorted(base.parent.glob('colab-*.json')):
+                stem = p.stem[len('colab-'):]
+                try:
+                    aid = normalize_colab_account_id(stem)
+                except ValueError:
+                    continue
+                if aid not in ids:
+                    ids.append(aid)
+        active = self.active_account_id
+        if active not in ids:
+            ids.append(active)
+        return ids
+
+    def credential(self, account_id: str | None = None):
+        target = self.path_for(account_id) if (self.purpose == 'colab' and account_id is not None) else self.path
+        try:
+            result = json.loads(target.read_text())
             if not isinstance(result, dict):
                 raise ValueError()
             return result
         except (OSError, ValueError):
             raise AdapterError(f'{self.purpose}授权文件缺失或无效，请配置独立凭据') from None
 
-    async def token(self, force=False):
+    async def token(self, force=False, account_id: str | None = None):
         async with self.lock:
-            c = self.credential()
+            target = self.path_for(account_id) if (self.purpose == 'colab' and account_id is not None) else self.path
+            c = self.credential(account_id=account_id)
             if not force and c.get('access_token') and float(c.get('expires_at') or 0) > time.time() + 90:
                 return c['access_token']
             if not c.get('refresh_token') or not c.get('client_id'):
@@ -82,7 +353,7 @@ class OAuth:
                 c.update(access_token=token['access_token'], expires_at=time.time() + int(token.get('expires_in', 3600)))
                 if token.get('refresh_token'):
                     c['refresh_token'] = token['refresh_token']
-                private_json(self.path, c)
+                private_json(target, c)
                 return c['access_token']
             except httpx.HTTPError:
                 raise AdapterError(f'{self.purpose}授权服务器连接失败') from None
@@ -112,6 +383,9 @@ class Runtime:
         self._starting_task = None
         self._kernel_verified_id = None
         self._kernel_verified_at = 0.0
+        self._min_retry_interval = 15.0
+        self._sleep = asyncio.sleep
+        self._jitter_fn = random.uniform
 
     def _save(self, **patch):
         self.handle.update(patch)
@@ -136,9 +410,29 @@ class Runtime:
 
     def _public(self):
         h = self.handle
-        return {**{k: h.get(k) for k in ('state', 'gpu', 'mode', 'endpoint', 'started_at', 'ready_at', 'stopped_at', 'stop_reason', 'stop_trigger', 'disconnected_at', 'error', 'actual_gpu', 'memory_used', 'memory_total', 'message')},
+        return {**{k: h.get(k) for k in (
+                    'state', 'gpu', 'mode', 'endpoint', 'started_at', 'ready_at', 'stopped_at',
+                    'stop_reason', 'stop_trigger', 'disconnected_at', 'error', 'actual_gpu',
+                    'memory_used', 'memory_total', 'message', 'gpu_strategy', 'candidate_gpus',
+                    'min_vram_gb', 'retry_attempt', 'retry_max', 'retry_interval',
+                    'next_retry_at', 'current_target_gpu',
+                )},
+                'colab_account': h.get('colab_account') or self.oauth.active_account_id,
+                'active_colab_account': self.oauth.active_account_id,
                 'last_activity': h.get('last_activity') if h.get('last_activity') is not None else self.last_activity,
                 'runtime_id': h.get('endpoint'), 'instance_id': h.get('endpoint'), 'worker_ports': h.get('worker_ports') or [8188], 'logs': h.get('logs', [])}
+
+    def _effective_account_id(self, account_id: str | None = None) -> str:
+        if account_id is not None:
+            return normalize_colab_account_id(account_id)
+        if self.handle.get('endpoint') or self.handle.get('state') in (_ACTIVE_RUNTIME_STATES | {'disconnected'}):
+            bound = self.handle.get('colab_account')
+            if bound:
+                try:
+                    return normalize_colab_account_id(bound)
+                except ValueError:
+                    pass
+        return self.oauth.active_account_id
 
     def _mark_disconnected(self, reason):
         disconnected_at = self.handle.get('disconnected_at') or time.time()
@@ -153,63 +447,88 @@ class Runtime:
         )
         return changed
 
-    async def _tun(self, method, path, params=None, headers=None):
-        token = await self.oauth.token()
+    async def _tun(self, method, path, params=None, headers=None, account_id: str | None = None):
+        aid = self._effective_account_id(account_id)
+        token = await self.oauth.token(account_id=aid)
         for attempt in range(2):
             try:
                 async with httpx.AsyncClient(timeout=60) as client:
                     r = await client.request(method, TUNNEL + path, params={'authuser': '0', **(params or {})},
                         headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json', 'X-Colab-Client-Agent': 'colab-cli', **(headers or {})})
             except httpx.HTTPError:
-                raise AdapterError('Colab隧道网络异常，操作结果可能未知；保留实例句柄后协调') from None
+                raise TunnelRequestError(
+                    'Colab隧道网络异常，操作结果可能未知；保留实例句柄后协调',
+                    status_code=None,
+                    payload=None,
+                    kind='network',
+                ) from None
             if r.status_code == 401 and attempt == 0:
-                token = await self.oauth.token(force=True)
+                token = await self.oauth.token(force=True, account_id=aid)
                 continue
             if r.status_code >= 400:
-                raise AdapterError(f'Colab隧道请求失败（HTTP {r.status_code}）')
-            text = r.text
-            if text.startswith(")]}'"):
-                text = text.split('\n', 1)[-1]
+                raise _classify_http_error(r.status_code, r.text)
+            text = _strip_xssi(r.text)
             try:
                 return json.loads(text) if text.strip() else {}
             except ValueError:
-                raise AdapterError('Colab隧道返回无效JSON') from None
+                raise TunnelRequestError('Colab隧道返回无效JSON', status_code=r.status_code, kind='http') from None
 
-    async def _assignments(self):
-        data = await self._tun('GET', '/tun/m/assignments')
+    async def _tun_call(self, method, path, params=None, headers=None, account_id: str | None = None):
+        if account_id is None or account_id == self._effective_account_id():
+            if params is None and headers is None:
+                return await self._tun(method, path)
+            if headers is None:
+                return await self._tun(method, path, params)
+            return await self._tun(method, path, params, headers)
+        return await self._tun(method, path, params, headers, account_id=account_id)
+
+    async def _assignments(self, account_id: str | None = None):
+        data = await self._tun_call('GET', '/tun/m/assignments', account_id=account_id)
         return data if isinstance(data, list) else data.get('assignments', [])
 
-    async def gpus(self):
-        info = await self._tun('GET', '/tun/m/ccu-info')
+    async def _list_assignments(self, account_id: str | None = None):
+        if account_id is None or account_id == self._effective_account_id():
+            return await self._assignments()
+        return await self._assignments(account_id=account_id)
+
+    async def gpus(self, account_id: str | None = None):
+        aid = self._effective_account_id(account_id)
+        info = await self._tun_call('GET', '/tun/m/ccu-info', account_id=account_id)
         # Live tunnel may return protobuf JSON's compact positional array.
         if isinstance(info, list):
             info = dict(zip(('currentBalance', 'consumptionRateHourly', 'assignmentsCount', 'eligibleGpus', 'unused4', 'unused5', 'eligibleTpus'), info))
-        self._quota = {
+        quota_snapshot = {
             'balance': info.get('currentBalance'),
             'consumption_rate': info.get('consumptionRateHourly'),
             'assignments_count': info.get('assignmentsCount'),
+            'account_id': aid,
             'updated_at': time.time(),
         }
-        self._quota_checked = time.monotonic()
+        if aid == self._effective_account_id():
+            self._quota = quota_snapshot
+            self._quota_checked = time.monotonic()
         return {'gpus': [{'id': str(g).upper(), 'name': str(g).upper(), 'eligible': True}
                          for g in info.get('eligibleGpus', [])],
                 'balance': info.get('currentBalance'), 'consumption_rate': info.get('consumptionRateHourly'),
-                'assignments_count': info.get('assignmentsCount'), 'cpu_available': True}
+                'assignments_count': info.get('assignmentsCount'), 'cpu_available': True, 'account_id': aid}
 
     async def quota(self, force=False):
         """Return cached Colab CU balance and burn rate without failing runtime status checks."""
-        if not force and self._quota is not None and time.monotonic() - self._quota_checked < 60:
+        aid = self._effective_account_id()
+        same_account = self._quota is not None and (self._quota.get('account_id') in (None, aid))
+        if not force and same_account and time.monotonic() - self._quota_checked < 60:
             return dict(self._quota)
         async with self._quota_lock:
-            if not force and self._quota is not None and time.monotonic() - self._quota_checked < 60:
+            same_account = self._quota is not None and (self._quota.get('account_id') in (None, aid))
+            if not force and same_account and time.monotonic() - self._quota_checked < 60:
                 return dict(self._quota)
-            if not self.oauth.path.is_file():
-                return dict(self._quota) if self._quota else None
+            if not self.oauth.path_for(aid).is_file():
+                return None
             try:
-                await self.gpus()
+                await self.gpus(account_id=aid)
             except Exception:
                 pass
-            return dict(self._quota) if self._quota else None
+            return dict(self._quota) if (self._quota and self._quota.get('account_id') in (None, aid)) else None
 
     def _proxy(self, assignment):
         p = assignment.get('runtimeProxyInfo') or {}
@@ -231,57 +550,247 @@ class Runtime:
         self._proxy(matched)
         return self.handle['proxy_url'], self.handle['proxy_token']
 
-    def reserve_start(self, gpu='G4', mode='temporary'):
+    def reserve_start(
+        self,
+        gpu='G4',
+        mode='temporary',
+        account_id: str | None = None,
+        *,
+        gpu_strategy='single',
+        fallback_gpus=None,
+        min_vram_gb=0,
+        auto_retry=None,
+        max_retries=None,
+        retry_interval=None,
+    ):
         # Persist acceptance before scheduling any network-bound work. No await:
         # concurrent HTTP submissions cannot both reserve the same runtime.
-        if self.lifecycle_lock.locked() or self.handle.get('endpoint') or self.handle.get('state') in {
-                'allocating', 'bootstrapping', 'syncing', 'starting', 'starting_comfy',
-                'ready', 'stopping', 'allocation_unknown'}:
+        if self.lifecycle_lock.locked() or self.handle.get('endpoint') or self.handle.get('state') in _ACTIVE_RUNTIME_STATES:
             raise AdapterError('机器正在运行、启动或待协调，禁止重复申请')
+        aid = normalize_colab_account_id(account_id) if account_id is not None else self.oauth.active_account_id
+        policy = normalize_start_policy(
+            gpu,
+            gpu_strategy=gpu_strategy,
+            fallback_gpus=fallback_gpus,
+            min_vram_gb=min_vram_gb,
+            auto_retry=auto_retry,
+            max_retries=max_retries,
+            retry_interval=retry_interval,
+            min_retry_interval=self._min_retry_interval,
+        )
         now = time.time()
-        self.handle = {'state': 'allocating', 'gpu': str(gpu).upper(), 'mode': mode,
-                       'started_at': now, 'ready_at': None, 'stopped_at': None,
-                       'stop_reason': None, 'stop_trigger': None, 'last_activity': now,
-                       'error': None,
-                       'message': '正在核对GPU可用性',
-                       'logs': [{'time': now, 'state': 'allocating', 'message': '正在核对GPU可用性'}]}
+        self.handle = {
+            'state': 'allocating',
+            'gpu': policy['gpu'],
+            'mode': mode,
+            'colab_account': aid,
+            'gpu_strategy': policy['gpu_strategy'],
+            'candidate_gpus': policy['candidate_gpus'],
+            'min_vram_gb': policy['min_vram_gb'],
+            'retry_attempt': 0,
+            'retry_max': policy['retry_max'],
+            'retry_interval': policy['retry_interval'],
+            'next_retry_at': None,
+            'current_target_gpu': policy['gpu'],
+            'started_at': now,
+            'ready_at': None,
+            'stopped_at': None,
+            'stop_reason': None,
+            'stop_trigger': None,
+            'last_activity': now,
+            'error': None,
+            'message': '正在核对GPU可用性',
+            'logs': [{'time': now, 'state': 'allocating', 'message': '正在核对GPU可用性'}],
+        }
         self.last_activity = now
         self._save()
         return self._public()
 
-    async def start(self, gpu='G4', mode='temporary', *, reserved=False):
+    async def start(
+        self,
+        gpu='G4',
+        mode='temporary',
+        *,
+        reserved=False,
+        account_id: str | None = None,
+        gpu_strategy='single',
+        fallback_gpus=None,
+        min_vram_gb=0,
+        auto_retry=None,
+        max_retries=None,
+        retry_interval=None,
+    ):
         if not reserved:
-            self.reserve_start(gpu, mode)
+            self.reserve_start(
+                gpu,
+                mode,
+                account_id=account_id,
+                gpu_strategy=gpu_strategy,
+                fallback_gpus=fallback_gpus,
+                min_vram_gb=min_vram_gb,
+                auto_retry=auto_retry,
+                max_retries=max_retries,
+                retry_interval=retry_interval,
+            )
         async with self.lifecycle_lock:
             self._starting_task = asyncio.current_task()
             self._kernel_verified_id = None
             self._kernel_verified_at = 0.0
+            post_inflight = False
             try:
-                gpu = str(gpu).upper()
-                available = await self.gpus()
-                if gpu != 'CPU' and gpu not in [r['id'] for r in available['gpus']]:
-                    raise AdapterError('所选GPU不在当前账号真实可用列表中')
-                request_id = str(uuid.uuid4())
-                params = {'nbh': request_id.replace('-', '_').ljust(44, '.')}
-                if gpu != 'CPU':
-                    params.update(variant='GPU', accelerator=gpu)
-                if self.settings().get('high_ram') and gpu not in {'L4', 'V5E1', 'V6E1'}:
-                    params['shape'] = 'hm'
-                self._save(request_id=request_id, assign_params=params, session_start_balance=available.get('balance'))
-                await self._event('allocating', '正在申请Colab运行时')
-                first = await self._tun('GET', '/tun/m/assign', params)
-                if first.get('endpoint'):
-                    assigned = first
+                aid = self._effective_account_id(account_id)
+                policy = {
+                    'gpu': str(self.handle.get('gpu') or gpu).upper(),
+                    'gpu_strategy': self.handle.get('gpu_strategy') or gpu_strategy or 'single',
+                    'candidate_gpus': list(self.handle.get('candidate_gpus') or [str(gpu).upper()]),
+                    'min_vram_gb': float(self.handle.get('min_vram_gb') or 0.0),
+                    'retry_max': int(self.handle.get('retry_max') or 0),
+                    'retry_interval': float(self.handle.get('retry_interval') if self.handle.get('retry_interval') is not None else 30.0),
+                }
+                available = await self.gpus(account_id=aid)
+                eligible_ids = [str(r['id']).upper() for r in (available.get('gpus') or []) if r.get('eligible', True)]
+                primary_gpu = policy['gpu']
+                if primary_gpu == 'CPU':
+                    candidates = ['CPU']
+                elif policy['gpu_strategy'] == 'single':
+                    if primary_gpu not in eligible_ids:
+                        raise TunnelRequestError('所选GPU不在当前账号真实可用列表中', kind='http')
+                    candidates = [primary_gpu]
                 else:
-                    if not first.get('token'):
-                        raise AdapterError('Colab未返回分配确认令牌')
-                    # Persist ambiguity BEFORE the non-idempotent network round trip.
-                    self._save(state='allocation_unknown')
-                    assigned = await self._tun('POST', '/tun/m/assign', params, {'X-Goog-Colab-Token': first['token']})
+                    min_vram = policy['min_vram_gb']
+                    candidates = [
+                        g for g in policy['candidate_gpus']
+                        if g in eligible_ids and (min_vram <= 0 or GPU_VRAM_GB.get(g, 0) >= min_vram)
+                    ]
+                    if not candidates:
+                        raise TunnelRequestError(f'当前账号没有满足显存要求（≥ {min_vram:g} GB）的可用 GPU', kind='http')
+                self._save(candidate_gpus=candidates, colab_account=aid, session_start_balance=available.get('balance'))
+
+                baseline_rows = await self._list_assignments(account_id=aid)
+                baseline_endpoints = {
+                    a.get('endpoint') for a in baseline_rows if isinstance(a, dict) and a.get('endpoint')
+                }
+
+                assigned = None
+                target_gpu = candidates[0]
+                retry_max = max(0, policy['retry_max'])
+                retry_interval = max(0.0, policy['retry_interval'])
+
+                for attempt in range(retry_max + 1):
+                    target_gpu = candidates[attempt % len(candidates)]
+                    request_id = str(uuid.uuid4())
+                    params = {'nbh': request_id.replace('-', '_').ljust(44, '.')}
+                    if target_gpu != 'CPU':
+                        params.update(variant='GPU', accelerator=target_gpu)
+                    if self.settings().get('high_ram') and target_gpu not in {'L4', 'V5E1', 'V6E1'}:
+                        params['shape'] = 'hm'
+                    self._save(
+                        gpu=target_gpu,
+                        current_target_gpu=target_gpu,
+                        retry_attempt=attempt,
+                        next_retry_at=None,
+                        request_id=request_id,
+                        assign_params=params,
+                        session_start_balance=available.get('balance'),
+                        colab_account=aid,
+                    )
+                    if attempt == 0:
+                        await self._event('allocating', f'正在申请Colab运行时（{target_gpu}）')
+                    else:
+                        await self._event('allocating', f'第 {attempt + 1}/{retry_max + 1} 次尝试申请 {target_gpu} 运行时')
+
+                    post_inflight = False
+                    try:
+                        first = await self._tun_call('GET', '/tun/m/assign', params, account_id=aid)
+                        if isinstance(first, dict) and first.get('endpoint'):
+                            assigned = first
+                        else:
+                            if not isinstance(first, dict) or not first.get('token'):
+                                raise _classify_assign_payload(first, is_post=False)
+                            # Persist ambiguity BEFORE the non-idempotent network round trip.
+                            post_inflight = True
+                            self._save(state='allocation_unknown')
+                            assigned = await self._tun_call(
+                                'POST',
+                                '/tun/m/assign',
+                                params,
+                                {'X-Goog-Colab-Token': first['token']},
+                                account_id=aid,
+                            )
+                            if not isinstance(assigned, dict) or not assigned.get('endpoint'):
+                                raise _classify_assign_payload(assigned, is_post=True)
+                            post_inflight = False
+                        break
+                    except TunnelRequestError as exc:
+                        # Reconcile remote assignments whenever POST was sent or capacity/network ambiguity occurred.
+                        if post_inflight or exc.kind in {'capacity', 'network'}:
+                            try:
+                                live_rows = await self._list_assignments(account_id=aid)
+                            except AdapterError:
+                                live_rows = None
+                            if live_rows is None:
+                                if post_inflight:
+                                    raise TunnelRequestError(
+                                        '分配请求后无法连接 Colab 对账接口，运行状态未知，请人工核对后再试',
+                                        kind='unknown',
+                                    ) from exc
+                            else:
+                                new_rows = [
+                                    a for a in live_rows
+                                    if isinstance(a, dict) and a.get('endpoint') and a.get('endpoint') not in baseline_endpoints
+                                ]
+                                if new_rows:
+                                    matched_new = new_rows[0]
+                                    proxy_info = matched_new.get('runtimeProxyInfo') or {}
+                                    if proxy_info.get('url') and proxy_info.get('token'):
+                                        assigned = matched_new
+                                        post_inflight = False
+                                        self._save(state='allocating', current_target_gpu=target_gpu)
+                                        await self._event(
+                                            'allocating',
+                                            f'远端对账发现已分配的实例（{matched_new.get("endpoint")}），直接接管',
+                                        )
+                                        break
+                                    raise TunnelRequestError(
+                                        '远端对账发现未完整就绪的实例句柄，请人工核对后再试',
+                                        kind='unknown',
+                                    ) from exc
+                                # Remote confirmed zero orphaned instance created on Colab.
+                                post_inflight = False
+
+                        if exc.kind in {'auth', 'rate_limit', 'quota', 'http', 'unknown'}:
+                            raise
+                        if attempt >= retry_max:
+                            raise TunnelRequestError(
+                                f'{target_gpu} 暂无空闲算力（已尝试 {retry_max + 1} 次均未成功）：{exc}',
+                                status_code=exc.status_code,
+                                payload=exc.payload,
+                                kind=exc.kind,
+                            ) from exc
+
+                        jitter = float(self._jitter_fn(0.0, 2.0)) if retry_interval > 0 else 0.0
+                        delay = max(0.0, retry_interval + jitter)
+                        next_gpu = candidates[(attempt + 1) % len(candidates)]
+                        next_at = time.time() + delay
+                        msg = (
+                            f'{target_gpu} 暂无空闲算力，{int(round(delay))} 秒后进行第 '
+                            f'{attempt + 2}/{retry_max + 1} 次自动抢卡（目标：{next_gpu}）'
+                        )
+                        self._save(
+                            state='waiting_for_capacity',
+                            retry_attempt=attempt + 1,
+                            next_retry_at=next_at,
+                            current_target_gpu=next_gpu,
+                            error=None,
+                        )
+                        await self._event('waiting_for_capacity', msg)
+                        await self._sleep(delay)
+
+                self._save(next_retry_at=None, current_target_gpu=target_gpu)
                 self._proxy(assigned)
                 await self._event('bootstrapping', '运行时已分配，安装完整ComfyUI')
                 code = (ROOT / 'colab' / 'bootstrap.py').read_text()
-                config = {'cpu': gpu == 'CPU', 'comfy_ref': self.settings().get('comfy_ref', 'master'),
+                config = {'cpu': target_gpu == 'CPU', 'comfy_ref': self.settings().get('comfy_ref', 'master'),
                           'custom_nodes': self.settings().get('custom_nodes', []),
                           'comfy_workers': int(self.settings().get('comfy_workers', 1))}
                 result = await self.execute(code + '\nbootstrap(' + repr(config) + ')', timeout=1800)
@@ -300,13 +809,23 @@ class Runtime:
                 self._health_failures = 0
                 ready_ts = time.time()
                 self.last_activity = ready_ts
-                self._save(ready_at=ready_ts, last_activity=ready_ts, stopped_at=None, stop_reason=None, stop_trigger=None)
+                self._save(
+                    ready_at=ready_ts,
+                    last_activity=ready_ts,
+                    next_retry_at=None,
+                    stopped_at=None,
+                    stop_reason=None,
+                    stop_trigger=None,
+                )
                 await self._event('ready', 'ComfyUI已就绪')
                 return self._public()
             except BaseException as exc:
                 # Retain the owned endpoint so stop() can release after bootstrap failure.
-                state = 'allocation_unknown' if self.handle.get('state') == 'allocation_unknown' and not self.handle.get('endpoint') else 'error'
-                self._save(error='启动被取消' if isinstance(exc, asyncio.CancelledError) else str(exc) if isinstance(exc, AdapterError) else '启动失败，请检查连接与初始化日志')
+                state = 'allocation_unknown' if (post_inflight and not self.handle.get('endpoint')) else 'error'
+                self._save(
+                    next_retry_at=None,
+                    error='启动被取消' if isinstance(exc, asyncio.CancelledError) else str(exc) if isinstance(exc, AdapterError) else '启动失败，请检查连接与初始化日志',
+                )
                 await self._event(state, self.handle['error'])
                 raise
             finally:
@@ -467,7 +986,9 @@ class Runtime:
                 except AdapterError as exc:
                     if self._mark_disconnected(str(exc)):
                         await self._event('disconnected', str(exc))
-        if self.oauth.path.is_file() and (self._quota is None or time.monotonic() - self._quota_checked > 60) and not self._quota_lock.locked():
+        aid = self._effective_account_id()
+        same_quota_account = self._quota is not None and (self._quota.get('account_id') in (None, aid))
+        if self.oauth.path_for(aid).is_file() and (not same_quota_account or time.monotonic() - self._quota_checked > 60) and not self._quota_lock.locked():
             try:
                 await asyncio.wait_for(self.quota(), timeout=8)
             except Exception:
@@ -483,7 +1004,7 @@ class Runtime:
         result['uptime'] = uptime
         result['comfy_url'] = '/comfy/' if result['state'] == 'ready' else None
         result['last_activity'] = self.last_activity
-        quota = dict(self._quota) if self._quota else None
+        quota = dict(self._quota) if (self._quota and self._quota.get('account_id') in (None, aid)) else None
         result['quota'] = quota
         start_bal = h.get('session_start_balance')
         result['session_start_balance'] = start_bal

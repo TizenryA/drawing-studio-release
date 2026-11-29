@@ -1,12 +1,17 @@
-# Drawing Studio (`v1.0.44`) 源码与架构交接文档
+# Drawing Studio (`v1.0.45`) 源码与架构交接文档
 
-本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.0.44` 干净公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
+本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.0.45` 干净公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
 
 ---
 
 ## 1. 版本基线与演进历史
 
-- **源码基线版本**：`1.0.44`（`backend/main.py` 中的 `FastAPI(..., version='1.0.44')`、`GET /api/health` 返回 `{"ok": true, "version": "1.0.44"}`、`web/package.json` 版本号 `1.0.44`）。
+- **源码基线版本**：`1.0.45`（`backend/main.py` 中的 `FastAPI(..., version='1.0.45')`、`GET /api/health` 返回 `{"ok": true, "version": "1.0.45"}`、`web/package.json` 版本号 `1.0.45`、`android/app/build.gradle` `versionName "1.0.45"`）。
+- **`1.0.44` → `1.0.45` 核心变更**：
+  - **动态 Colab 多账号槽位管理**：在 `backend/oauth_flow.py` 与 `backend/main.py` 移除历史硬编码账号限制，新增 `GET/POST /api/oauth/colab/accounts`、`DELETE /api/oauth/colab/accounts/{account_id}`、`POST /api/oauth/colab/active`（同时兼容历史 `colab-account3.json` 文件）；修复 `start_runtime()` 并发 409 冲突前过早覆盖 `active_colab_account` 的竞态缺陷；在 `web/src/components/OAuthPanel.jsx`、`web/src/pages/Machine.jsx` 与 `demoApi.js` 实现槽位增删切换 UI 与离线模拟。
+  - **原生自动排队抢卡与显存安全降级策略**：在 `backend/runtime.py` 引入 `waiting_for_capacity` 运行时态、`normalize_start_policy()`、`GPU_VRAM_GB`（含 `G4: 96`）显存映射、`single`（严格单卡不降级）与 `fallback`（按候选序 + `min_vram_gb` 下限轮询）策略；每轮探测前向 Colab `/tun/m/assignments` 核对远端活跃实例防重开孤儿；`DRAWING_CAPACITY_MAX_RETRIES` 默认保持 `0` 关闭，遇到 401/403/429 或配额耗尽立即终止；`idle_watchdog_tick` 跳过 `waiting_for_capacity`；`stop()` 支持秒级唤醒终止队列。前端 `Machine.jsx` 与 `machineState.js` 增加策略选择、倒计时横幅与「停止抢卡」按钮。
+  - **SeedVR2 Full-HD 高清增强面板**：新增 `web/src/components/SeedVR2Panel.jsx`、`web/src/components/HelpTip.jsx`、`web/src/seedvr2Config.js` 与 `backend/test_seedvr2_full_hd.py`，提供 `full_hd` / `balanced` / `low_vram` 预设与完整参数交互文档。
+  - **Android Termux 原生版、PWA 与独立 Android APK**：新增 `requirements-termux.txt`、`ops/install-termux.sh`、`ops/start-termux.sh`、`ops/termux-widget-start.sh`、`ops/README-TERMUX.md`；补充 `web/public/manifest.webmanifest` 与图标；新增 `android/` 纯 SDK Java/Gradle 工程（`com.tizenry.drawingstudio`）与 `web/src/api.js` / `Gallery.jsx` / `Settings.jsx` / `App.jsx` 的 `window.DrawingStudioAndroid` Bridge 适配。
 - **`1.0.43` → `1.0.44` 核心变更**：
   - 修复 Issue #1 空闲自动关机误触发：在 `backend/runtime.py` 中记录并持久化每次实例的 `ready_at` / `last_activity`（热升级旧 `runtime.json` 时于 `status()` 自动回填），并在 `backend/main.py` 将 `idle_watchdog` 空闲计时严格锚定于 `>= ready_at`，接入模型同步与 `/comfy/` 代理活动，增加异步窗口竞态二次复核与 `require_ready=True` 停机保护。
   - 修复单次运行的 `persistent` / `temporary` 模式覆盖：`idle_watchdog`（`_effective_runtime_mode`）与前端机器页 `web/src/pages/Machine.jsx` 均优先遵循当前活跃实例的 `runtime.mode`，不再被全局 `settings.mode` 覆盖。
@@ -136,6 +141,8 @@
 | [ops/install_frame_interpolation.py](./ops/install_frame_interpolation.py) | 在就绪 GPU 上在线安装 `ComfyUI-Frame-Interpolation` 并重启 ComfyUI |
 | [ops/h3_gpu_control.py](./ops/h3_gpu_control.py) | 容器内通过 stdin 向运行中 Colab GPU 内核发送受控诊断代码 |
 | [ops/backup.sh](./ops/backup.sh) | 使用 SQLite Online Backup API 安全备份数据库、配置与工作流 |
+| [ops/install-termux.sh](./ops/install-termux.sh) & [ops/start-termux.sh](./ops/start-termux.sh) | Android Termux 原生环境安装器（复用 `python-pillow` + `requirements-termux.txt`）、唤醒锁启动与桌面 Widget 启动脚本 |
+| [android/](./android/README.md) | 独立 Android WebView 原生壳工程（`com.tizenry.drawingstudio`），含服务器切换器、外置 OAuth 跳转与 `MediaStore.Downloads` 分片保存桥 |
 
 ---
 
@@ -151,7 +158,7 @@
 | 分组 | 端点 |
 | :--- | :--- |
 | 鉴权与设置 | `POST /api/auth/logout`、`GET/PATCH /api/settings`、`GET/POST /api/keys`、`DELETE /api/keys/{key_id}`、`GET /api/requests`、`GET /api/events` |
-| OAuth 独立授权 | `GET /api/oauth/status`、`POST /api/oauth/{purpose}/start`、`POST /api/oauth/{purpose}/exchange`、`GET /api/oauth/{purpose}/callback`、`POST /api/oauth/{purpose}/import`、`POST /api/oauth/{purpose}/test`、`DELETE /api/oauth/{purpose}` |
+| OAuth 独立授权 | `GET /api/oauth/status`、`GET/POST /api/oauth/colab/accounts`、`DELETE /api/oauth/colab/accounts/{account_id}`、`POST /api/oauth/colab/active`、`POST /api/oauth/{purpose}/start`、`POST /api/oauth/{purpose}/exchange`、`GET /api/oauth/{purpose}/callback`、`POST /api/oauth/{purpose}/import`、`POST /api/oauth/{purpose}/test`、`DELETE /api/oauth/{purpose}` |
 | 运行时 | `GET /api/runtime`、`GET /api/runtime/gpus`、`GET /api/runtime/logs`、`POST /api/runtime/start`、`POST /api/runtime/stop`、`POST /api/runtime/reset`、`POST /api/runtime/recover`、`POST /api/runtime/restart` |
 | 模型与工作流 | `GET /api/models`、`POST /api/models/scan`、`PATCH/DELETE /api/models/{model_id}`、`POST /api/models/{model_id}/sync`、`POST /api/models/sync-batch`、`POST /api/models/{model_id}/sync/cancel`、`DELETE /api/models/{model_id}/cache`、`GET/POST /api/workflows`、`GET/DELETE /api/workflows/{workflow_id}`、`GET/POST/DELETE /api/presets` |
 | 任务与上传 | `GET/POST /api/tasks`、`GET /api/tasks/{task_id}`、`POST /api/tasks/{task_id}/cancel`、`POST/GET /api/uploads` |
@@ -225,7 +232,7 @@ STUDIO_DIR=/opt/drawing-studio bash ops/backup.sh
    - 先运行 `ops/backup.sh` 完成在线备份。
    - 执行 `docker compose build && docker compose up -d`。
 3. **上线后验收**：
-   - 验证 `GET /api/health` 返回 `{"ok": true, "version": "1.0.44"}`。
+   - 验证 `GET /api/health` 返回 `{"ok": true, "version": "1.0.45"}`。
    - 验证登录态、`/api/runtime` 状态接管、`GET /api/gallery?page=1&limit=12` 列表及视频播放（206 Range）。
 4. **回滚方法**：
    - 若需回滚，先在无活跃任务时停止容器，切回旧镜像版本并恢复升级前备份的 `data/` 与 `compose.yaml`，再启动容器。

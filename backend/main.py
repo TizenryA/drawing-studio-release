@@ -114,7 +114,7 @@ async def lifespan(app):
         task.cancel()
 
 
-app = FastAPI(title='Drawing Studio', version='1.0.44', lifespan=lifespan)
+app = FastAPI(title='Drawing Studio', version='1.0.45', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -152,7 +152,7 @@ async def runtime_error(request, exc):
 
 @app.get('/api/health')
 async def health():
-    return {'ok': True, 'version': '1.0.44'}
+    return {'ok': True, 'version': '1.0.45'}
 
 
 @app.get('/api/auth/status')
@@ -199,11 +199,25 @@ async def get_settings():
         result['colab_configured'] = st['colab']['configured']
         result['drive_account_email'] = st['drive']['account_email']
         result['colab_account_email'] = st['colab']['account_email']
+        result['active_colab_account'] = st.get('active_colab_account') or 'default'
+        result['colab_accounts'] = [
+            {
+                'id': acc['id'],
+                'label': acc.get('label') or acc['id'],
+                'configured': bool(acc.get('configured')),
+                'account_email': acc.get('account_email') or '',
+                'active': bool(acc.get('active')),
+                'path_hint': acc.get('path_hint') or '',
+            }
+            for acc in st.get('colab_accounts') or []
+        ]
     else:
         result['drive_configured'] = bool(drive and drive.oauth.path.is_file())
         result['colab_configured'] = bool(runtime and runtime.oauth.path.is_file())
         result['drive_account_email'] = ''
         result['colab_account_email'] = ''
+        result['active_colab_account'] = result.get('active_colab_account') or 'default'
+        result['colab_accounts'] = result.get('colab_accounts') or []
     if result.get('prune_local_after_archive') is None:
         result['prune_local_after_archive'] = True
     if result.get('comfy_workers') is None:
@@ -218,12 +232,35 @@ async def get_settings():
     return result
 
 
+def _is_runtime_active_for_account_switch():
+    if runtime is None:
+        return False
+    h = getattr(runtime, 'handle', None) or {}
+    return bool(h.get('endpoint') or h.get('state') in {
+        'allocating', 'waiting_for_capacity', 'bootstrapping', 'syncing',
+        'starting', 'starting_comfy', 'ready', 'stopping', 'allocation_unknown',
+    })
+
+
 @app.patch('/api/settings')
 async def update_settings(request: Request):
+    from .runtime import normalize_colab_account_id
     patch = await request.json()
     if patch.get('password'):
         patch['password_hash'] = password_hash(patch.pop('password'))
     patch.pop('password', None)
+    if 'active_colab_account' in patch:
+        try:
+            target_account = normalize_colab_account_id(patch['active_colab_account'])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        current_active = (settings().get('active_colab_account') or 'default')
+        if target_account != current_active and _is_runtime_active_for_account_switch():
+            raise HTTPException(409, '当前机器正在运行或启动中，请先关机再切换 Colab 账号')
+        patch['active_colab_account'] = target_account
+        if runtime is not None:
+            runtime._quota = None
+            runtime._quota_checked = 0.0
     if 'comfy_workers' in patch:
         raw_workers = patch['comfy_workers']
         if isinstance(raw_workers, bool):
@@ -375,13 +412,90 @@ async def oauth_import(purpose: str, request: Request):
 
 
 @app.post('/api/oauth/{purpose}/test')
-async def oauth_test(purpose: str):
-    return await _oauth_manager().test_connection(purpose)
+async def oauth_test(purpose: str, account_id: str | None = None):
+    return await _oauth_manager().test_connection(purpose, account_id=account_id)
 
 
 @app.delete('/api/oauth/{purpose}')
-async def oauth_disconnect(purpose: str):
-    return _oauth_manager().disconnect(purpose)
+async def oauth_disconnect(purpose: str, account_id: str | None = None):
+    return _oauth_manager().disconnect(purpose, account_id=account_id)
+
+
+@app.get('/api/oauth/colab/accounts')
+async def oauth_colab_accounts(request: Request):
+    from .oauth_flow import resolve_callback_url
+    return {
+        'active_colab_account': runtime.oauth.active_account_id if runtime else 'default',
+        'accounts': _oauth_manager().colab_accounts(callback_url=resolve_callback_url(request, 'colab')),
+    }
+
+
+@app.post('/api/oauth/colab/accounts')
+async def oauth_create_colab_account(request: Request):
+    from .oauth_flow import resolve_callback_url
+    body = await request.json()
+    try:
+        res = _oauth_manager().create_colab_account(
+            db,
+            account_id=body.get('account_id') or body.get('id'),
+            label=body.get('label'),
+            callback_url=resolve_callback_url(request, 'colab'),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return res
+
+
+@app.delete('/api/oauth/colab/accounts/{account_id}')
+async def oauth_delete_colab_account(account_id: str, request: Request):
+    from .oauth_flow import resolve_callback_url
+    from .runtime import normalize_colab_account_id
+    try:
+        target = normalize_colab_account_id(account_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    bound = (getattr(runtime, 'handle', None) or {}).get('colab_account') if runtime else None
+    if _is_runtime_active_for_account_switch() and bound == target:
+        raise HTTPException(409, '该 Colab 账号正在运行或抢卡中，请先关机或停止抢卡后再删除')
+    try:
+        return _oauth_manager().delete_colab_account(
+            db,
+            target,
+            callback_url=resolve_callback_url(request, 'colab'),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.post('/api/oauth/colab/active')
+async def oauth_select_colab_account(request: Request):
+    from .runtime import normalize_colab_account_id
+    body = await request.json()
+    try:
+        target = normalize_colab_account_id(body.get('account_id'))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    current = (settings().get('active_colab_account') or 'default')
+    if target != current and _is_runtime_active_for_account_switch():
+        raise HTTPException(409, '当前机器正在运行或启动中，请先关机再切换 Colab 账号')
+    patch = {'id': 'main', 'active_colab_account': target}
+    if body.get('label'):
+        meta = [dict(x) for x in (settings().get('colab_accounts') or []) if isinstance(x, dict) and x.get('id')]
+        existing = next((x for x in meta if x.get('id') == target), None)
+        if existing:
+            existing['label'] = str(body['label']).strip()
+        else:
+            meta.append({'id': target, 'label': str(body['label']).strip()})
+        patch['colab_accounts'] = meta
+    db.save('settings', patch)
+    if runtime is not None:
+        runtime._quota = None
+        runtime._quota_checked = 0.0
+    return {
+        'ok': True,
+        'active_colab_account': target,
+        'status': _oauth_manager().all_status(request),
+    }
 
 
 @app.get('/api/runtime')
@@ -393,8 +507,8 @@ async def runtime_status():
 
 
 @app.get('/api/runtime/gpus')
-async def gpu_list():
-    return await runtime.gpus()
+async def gpu_list(account_id: str | None = None):
+    return await runtime.gpus(account_id=account_id)
 
 
 @app.get('/api/runtime/logs')
@@ -404,13 +518,35 @@ async def runtime_logs():
 
 @app.post('/api/runtime/start', status_code=202)
 async def start_runtime(request: Request):
+    from .runtime import normalize_colab_account_id
     body = await request.json()
     gpu, mode = body.get('gpu', 'G4'), body.get('mode', settings().get('mode', 'temporary'))
+    raw_account = body.get('account_id') or body.get('colab_account')
+    account_id = None
+    if raw_account is not None and str(raw_account).strip() != '':
+        try:
+            account_id = normalize_colab_account_id(raw_account)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+    policy_kwargs = {
+        'gpu_strategy': body.get('gpu_strategy', 'single'),
+        'fallback_gpus': body.get('fallback_gpus'),
+        'min_vram_gb': body.get('min_vram_gb', 0),
+        'auto_retry': body.get('auto_retry'),
+        'max_retries': body.get('max_retries'),
+        'retry_interval': body.get('retry_interval'),
+    }
     try:
-        accepted = runtime.reserve_start(gpu, mode)
+        accepted = runtime.reserve_start(gpu, mode, account_id=account_id, **policy_kwargs)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from None
-    spawn(runtime.start(gpu, mode, reserved=True))
+    if account_id is not None and account_id != (settings().get('active_colab_account') or 'default'):
+        db.save('settings', {'id': 'main', 'active_colab_account': account_id})
+        runtime._quota = None
+        runtime._quota_checked = 0.0
+    spawn(runtime.start(gpu, mode, reserved=True, account_id=account_id, **policy_kwargs))
     return accepted
 
 
@@ -771,6 +907,12 @@ async def remove_preset(preset_id: str):
 @app.get('/api/workflows')
 async def list_workflows():
     return workflows.list()
+
+
+@app.get('/api/seedvr2/catalog')
+async def seedvr2_catalog():
+    from .workflows import SEEDVR2_MODELS, SEEDVR2_PRESETS
+    return {'models': SEEDVR2_MODELS, 'presets': SEEDVR2_PRESETS}
 
 
 @app.get('/api/workflows/{workflow_id}')

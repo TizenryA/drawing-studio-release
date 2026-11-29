@@ -2,9 +2,9 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Search, Heart, Upload, Download, Trash2, Check, Maximize2, Copy, Play,
   RefreshCw, ArrowUpRight, SlidersHorizontal, Film, Folder, FolderPlus, Pencil,
-  ChevronLeft, ChevronRight, CloudDownload,
+  ChevronLeft, ChevronRight, ChevronDown, ChevronUp, CloudDownload,
 } from 'lucide-react';
-import { api, post, patch, remove, enc, download } from '../api';
+import { api, post, patch, remove, enc, download, saveBlobDownload } from '../api';
 import { Button, IconButton, Field, Empty, ErrorBox, Modal, words, Fold } from '../ui';
 import { UpscaleModal, VideoSeedVR2Modal, baseUpscale } from '../components/Pickers';
 import MediaPreview, { isVideo } from '../components/MediaPreview';
@@ -66,6 +66,9 @@ export default function Gallery({
   const [batchProject, setBatchProject] = useState('');
   const [batchTags, setBatchTags] = useState('');
   const [concatTrim, setConcatTrim] = useState(5);
+  const [projectsExpanded, setProjectsExpanded] = useState(false);
+
+  const projectChipsRef = useRef(null);
 
   const seq = useRef(0);
   const detailSeq = useRef(0);
@@ -302,7 +305,41 @@ export default function Gallery({
     <div className="stack">
       {/* Project Folder Bar */}
       <div className="project-bar">
-        <div className="project-chips" role="tablist" aria-label="项目文件夹">
+        <div className="project-bar-head row between" style={{ gap: '8px' }}>
+          <div className="row" style={{ gap: '6px', minWidth: 0 }}>
+            <Folder size={14} />
+            <strong className="small">项目 ({projectList.length})</strong>
+            {project && (
+              <span className="muted small truncate">· {project === UNASSIGNED_PROJECT ? '未分类' : project}</span>
+            )}
+          </div>
+          {projectList.length > 3 && (
+            <button
+              type="button"
+              className="project-toggle-btn"
+              aria-expanded={projectsExpanded}
+              onClick={() => setProjectsExpanded(v => !v)}
+            >
+              {projectsExpanded ? (
+                <>
+                  <span>收起单行</span>
+                  <ChevronUp size={14} />
+                </>
+              ) : (
+                <>
+                  <span>展开全部 ({projectList.length + 2})</span>
+                  <ChevronDown size={14} />
+                </>
+              )}
+            </button>
+          )}
+        </div>
+        <div
+          ref={projectChipsRef}
+          className={`project-chips ${projectsExpanded ? 'expanded' : 'collapsed'}`}
+          role="tablist"
+          aria-label="项目文件夹"
+        >
           <button
             type="button"
             role="tab"
@@ -460,12 +497,7 @@ export default function Gallery({
                     body: JSON.stringify({ ids: selected, action: 'download' }),
                   });
                   if (!response.ok) throw new Error('批量下载失败（HTTP ' + response.status + '）');
-                  const u = URL.createObjectURL(await response.blob());
-                  const a = document.createElement('a');
-                  a.href = u;
-                  a.download = 'drawing-studio.zip';
-                  a.click();
-                  setTimeout(() => URL.revokeObjectURL(u), 10000);
+                  await saveBlobDownload(await response.blob(), 'drawing-studio.zip');
                 } catch (e) {
                   setError(e.message);
                 } finally {
@@ -634,8 +666,8 @@ export default function Gallery({
           setNotice={setNotice}
         />
       )}
-      {upscale && <UpscaleModal image={upscale} models={models} workflows={workflows} value={{ ...baseUpscale, enabled: true, mode: 'fast' }} onClose={() => setUpscale(null)} submit={submit} />}
-      {videoUpscale && <VideoSeedVR2Modal video={videoUpscale} runtime={runtime} onClose={() => setVideoUpscale(null)} submit={submit} />}
+      {upscale && <UpscaleModal image={upscale} models={models} workflows={workflows} runtime={runtime} value={{ ...baseUpscale, enabled: true, mode: 'fast' }} onClose={() => setUpscale(null)} submit={submit} />}
+      {videoUpscale && <VideoSeedVR2Modal video={videoUpscale} runtime={runtime} models={models} onClose={() => setVideoUpscale(null)} submit={submit} />}
       {importing && (
         <ImportModal
           projects={projectList}

@@ -1,31 +1,62 @@
 import React, { useState, useEffect } from 'react';
 import { Cpu, Power, ArrowUpRight, RefreshCw, Check, Terminal, RotateCcw, Coins } from 'lucide-react';
-import { api, list, post } from '../api';
+import { api, list, post, enc } from '../api';
 import { Button, ErrorBox, Field, Section, Status, Fold, TaskStatus, TaskProgress, isTaskActive } from '../ui';
 import { getMachineViewState } from '../machineState';
 import { taskTitle, taskTypeBadge, taskCostDisplay, formatCu } from '../taskData';
 
+const GPU_VRAM_GB = {
+  G4: 96,
+  H100: 80,
+  A100_80GB: 80,
+  A100: 40,
+  L4: 24,
+  V100: 16,
+  T4: 16,
+};
+
 const GPU_HINTS = {
   G4: '96 GB 显存 · 视频与精修首推',
   H100: '80 GB 显存 · 旗舰算力',
+  A100_80GB: '80 GB 显存 · 超大容量',
   A100: '40 GB 显存 · 均衡高速',
   L4: '24 GB 显存 · 轻量高性价比',
+  V100: '16 GB 显存 · 经典高速',
   T4: '16 GB 显存 · 入门测试',
 };
+
+const DEFAULT_FALLBACK_ORDER = ['G4', 'H100', 'A100', 'L4', 'T4'];
 
 export default function Machine({ runtime, runtimeError, runtimeAction, settings, tasks, models = [], workflows = [], refresh, openSettings }) {
   const [gpus, setGpus] = useState([]);
   const [gpuInfo, setGpuInfo] = useState(null);
   const [gpu, setGpu] = useState('');
   const [mode, setMode] = useState(settings.mode || 'temporary');
+  const [colabAccount, setColabAccount] = useState(runtime?.colab_account || settings?.active_colab_account || 'default');
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+  const [gpuStrategy, setGpuStrategy] = useState('single');
+  const [fallbackGpus, setFallbackGpus] = useState(['G4', 'H100', 'A100', 'L4']);
+  const [minVramGb, setMinVramGb] = useState(0);
+  const [autoRetry, setAutoRetry] = useState(false);
+  const [maxRetries, setMaxRetries] = useState(20);
+  const [retryInterval, setRetryInterval] = useState(30);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [error, setError] = useState('');
   const [gpuError, setGpuError] = useState('');
   const [busy, setBusy] = useState('');
   const [logs, setLogs] = useState(null);
 
-  const loadGpus = async () => {
+  const colabAccounts = Array.isArray(settings?.colab_accounts) && settings.colab_accounts.length
+    ? settings.colab_accounts
+    : [
+        { id: 'default', label: '主账号 (default)', configured: !!settings?.colab_configured, account_email: settings?.colab_account_email || '' },
+      ];
+
+  const loadGpus = async (accountId = null) => {
     try {
-      const response = await api('/api/runtime/gpus');
+      const targetAcc = accountId || colabAccount || settings?.active_colab_account || '';
+      const q = targetAcc ? `?account_id=${enc(targetAcc)}` : '';
+      const response = await api('/api/runtime/gpus' + q);
       const result = Array.isArray(response) ? response : list(response.gpus);
       setGpus(result);
       if (!Array.isArray(response) && response) setGpuInfo(response);
@@ -57,6 +88,26 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
     if (settings.mode) setMode(settings.mode);
   }, [settings.mode]);
 
+  useEffect(() => {
+    const nextAcc = runtime?.colab_account || settings?.active_colab_account;
+    if (nextAcc) setColabAccount(nextAcc);
+  }, [runtime?.colab_account, settings?.active_colab_account]);
+
+  const selectColabAccount = async nextAcc => {
+    setColabAccount(nextAcc);
+    setError('');
+    setSwitchingAccount(true);
+    try {
+      await post('/api/oauth/colab/active', { account_id: nextAcc });
+      await refresh(['settings', 'runtime']);
+      await loadGpus(nextAcc);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSwitchingAccount(false);
+    }
+  };
+
   const action = async (name, body) => {
     setBusy(name);
     setError('');
@@ -77,6 +128,7 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
     uncertain,
     isUnknown,
     isDisconnected,
+    isWaitingCapacity,
     active,
     ready,
     canStart,
@@ -85,8 +137,33 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
     showMemory,
     memoryPercent,
   } = getMachineViewState(runtime, runtimeError);
+
+  useEffect(() => {
+    if (!isWaitingCapacity) return undefined;
+    setNowSec(Math.floor(Date.now() / 1000));
+    const timer = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [isWaitingCapacity]);
+
+  const gpuVram = id => {
+    const found = gpus.find(g => g.id === id);
+    return GPU_VRAM_GB[id] ?? found?.memory ?? 0;
+  };
+  const allGpuIds = (gpus.length ? gpus.map(g => g.id).filter(Boolean) : DEFAULT_FALLBACK_ORDER);
+  const effectiveFallbackGpus = [gpu, ...fallbackGpus.filter(id => id && id !== gpu)]
+    .filter(Boolean)
+    .filter(id => id === gpu || !allGpuIds.length || allGpuIds.includes(id))
+    .filter(id => !minVramGb || gpuVram(id) === 0 || gpuVram(id) >= Number(minVramGb));
+  const toggleFallbackGpu = id => {
+    if (!id || id === gpu) return;
+    setFallbackGpus(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  };
+  const waitRemainSec = isWaitingCapacity && runtime?.next_retry_at
+    ? Math.max(0, Math.ceil(runtime.next_retry_at - nowSec))
+    : 0;
+
   const steps = ['分配 GPU', '准备环境', '启动 ComfyUI', '服务可用'];
-  const at = ({ allocating: 0, bootstrapping: 1, syncing: 1, starting: 2, starting_comfy: 2, ready: 3 })[runtime?.state] ?? -1;
+  const at = ({ waiting_for_capacity: 0, allocating: 0, bootstrapping: 1, syncing: 1, starting: 2, starting_comfy: 2, ready: 3 })[runtime?.state] ?? -1;
 
   const balance = runtime?.quota?.balance ?? gpuInfo?.balance;
   const rate = runtime?.quota?.consumption_rate ?? gpuInfo?.consumption_rate;
@@ -118,6 +195,29 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
           <p className="muted">
             {statusSubtitle}
           </p>
+          {isWaitingCapacity && (
+            <div className="waiting-banner" role="status">
+              <div className="row between wrap" style={{ gap: '8px' }}>
+                <div>
+                  <strong>
+                    排队抢卡中 · 第 {runtime?.retry_attempt || 0}/{runtime?.retry_max || 0} 轮
+                  </strong>
+                  <div className="muted small">
+                    当前目标：{runtime?.current_target_gpu || runtime?.gpu || '—'}
+                    {Array.isArray(runtime?.candidate_gpus) && runtime.candidate_gpus.length > 1
+                      ? ` · 候选序列：${runtime.candidate_gpus.join(' → ')}`
+                      : ''}
+                    {runtime?.next_retry_at ? ` · 下次探测：${waitRemainSec}s` : ''}
+                  </div>
+                  {runtime?.message && <div className="muted small">{runtime.message}</div>}
+                </div>
+                <Button className="mini-btn" onClick={() => action('stop')} disabled={!!busy}>
+                  <Power size={14} />
+                  {busy === 'stop' ? '正在停止…' : '停止抢卡'}
+                </Button>
+              </div>
+            </div>
+          )}
 
           {/* 4-metric overview */}
           <div className="machine-metrics-grid">
@@ -171,7 +271,25 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
         </section>
 
         <Section title="运行配置">
-          <ErrorBox error={gpuError} retry={loadGpus} />
+          <ErrorBox error={gpuError} retry={() => loadGpus()} />
+          <Field
+            label="Colab 算力账号"
+            hint={active ? '机器运行或排队中不可切换账号，停止后可自由切换' : '可在主账号与自定义 Colab 账号槽位之间切换；未绑定或新增槽位请点设置→账号授权'}
+          >
+            <select
+              value={colabAccount}
+              onChange={e => selectColabAccount(e.target.value)}
+              disabled={(active && !isUnknown) || switchingAccount}
+            >
+              {colabAccounts.map(acc => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.label || acc.id}
+                  {acc.account_email ? ` · ${acc.account_email}` : ''}
+                  {acc.configured ? ' · 已授权' : ' · 未绑定'}
+                </option>
+              ))}
+            </select>
+          </Field>
           <Field label="GPU 型号">
             <select value={gpu} onChange={e => setGpu(e.target.value)} disabled={active && !isUnknown}>
               <option value="">{gpus.length ? '选择可用 GPU' : '尚无可用 GPU 信息'}</option>
@@ -204,23 +322,152 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
               </label>
             ))}
           </div>
+          <div className="capacity-policy-box">
+            <Field label="抢卡策略" hint="固定单卡严格不降级；自动轮询会在目标卡无空闲时按候选顺序向下尝试。">
+              <div className="strategy-tabs" role="radiogroup" aria-label="抢卡策略">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={gpuStrategy === 'single'}
+                  className={gpuStrategy === 'single' ? 'active' : ''}
+                  disabled={active && !isUnknown}
+                  onClick={() => setGpuStrategy('single')}
+                >
+                  仅抢指定卡（严格不降级）
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={gpuStrategy === 'fallback'}
+                  className={gpuStrategy === 'fallback' ? 'active' : ''}
+                  disabled={active && !isUnknown}
+                  onClick={() => setGpuStrategy('fallback')}
+                >
+                  自动轮询候选卡
+                </button>
+              </div>
+            </Field>
+
+            {gpuStrategy === 'fallback' && (
+              <div className="stack" style={{ gap: '10px', marginTop: '8px' }}>
+                <Field label="最低显存安全下限" hint="自动过滤低于此显存的 GPU，防止 SeedVR2 / 视频任务爆显存">
+                  <select
+                    value={minVramGb}
+                    onChange={e => setMinVramGb(Number(e.target.value) || 0)}
+                    disabled={active && !isUnknown}
+                  >
+                    <option value={0}>不限显存</option>
+                    <option value={16}>≥ 16 GB（T4 / V100 及以上）</option>
+                    <option value={24}>≥ 24 GB（L4 / A100 / H100 / G4）</option>
+                    <option value={40}>≥ 40 GB（A100 / H100 / G4）</option>
+                    <option value={80}>≥ 80 GB（H100 / A100_80GB / G4）</option>
+                  </select>
+                </Field>
+                <Field label="候选 GPU 序列" hint={`当前轮询顺序：${effectiveFallbackGpus.join(' → ') || gpu || '—'}`}>
+                  <div className="fallback-gpu-list">
+                    {allGpuIds.map(id => {
+                      const vram = gpuVram(id);
+                      const belowFloor = minVramGb > 0 && vram > 0 && vram < minVramGb;
+                      const isPrimary = id === gpu;
+                      const checked = isPrimary || fallbackGpus.includes(id);
+                      return (
+                        <label
+                          key={id}
+                          className={`fallback-gpu-chip${checked ? ' checked' : ''}${belowFloor ? ' dimmed' : ''}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={isPrimary || (active && !isUnknown)}
+                            onChange={() => toggleFallbackGpu(id)}
+                          />
+                          <span>{id}</span>
+                          {vram > 0 && <small>{vram}GB</small>}
+                          {isPrimary && <small>首选</small>}
+                          {!isPrimary && belowFloor && <small>低于下限</small>}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </Field>
+              </div>
+            )}
+
+            <div className="retry-row" style={{ marginTop: '10px' }}>
+              <label className="row" style={{ gap: '8px', cursor: active && !isUnknown ? 'not-allowed' : 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={autoRetry}
+                  disabled={active && !isUnknown}
+                  onChange={e => setAutoRetry(e.target.checked)}
+                />
+                <span>无空闲卡时自动排队抢卡</span>
+              </label>
+              <small className="muted">
+                遇到 Colab 机房无空闲算力（NO_RUNTIMES / 503）时按间隔自动重试，配额不足或授权失效会立即停止。
+              </small>
+              {autoRetry && (
+                <div className="row wrap" style={{ gap: '10px', marginTop: '6px' }}>
+                  <label className="stack" style={{ gap: '4px', flex: '1 1 130px' }}>
+                    <small className="muted">最多重试轮数</small>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={maxRetries}
+                      disabled={active && !isUnknown}
+                      onChange={e => setMaxRetries(Math.max(1, Math.min(100, Number(e.target.value) || 20)))}
+                    />
+                  </label>
+                  <label className="stack" style={{ gap: '4px', flex: '1 1 130px' }}>
+                    <small className="muted">轮询间隔（秒，≥15）</small>
+                    <input
+                      type="number"
+                      min={15}
+                      max={300}
+                      value={retryInterval}
+                      disabled={active && !isUnknown}
+                      onChange={e => setRetryInterval(Math.max(15, Math.min(300, Number(e.target.value) || 30)))}
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+          </div>
+
           <ErrorBox error={error} />
           <div className="row actions">
             {!active && !needsReset && (
-              <Button primary onClick={() => action('start', { gpu, mode })} disabled={!canStart || !gpu || !!busy}>
+              <Button
+                primary
+                onClick={() =>
+                  action('start', {
+                    gpu,
+                    mode,
+                    account_id: colabAccount,
+                    gpu_strategy: gpuStrategy,
+                    fallback_gpus: gpuStrategy === 'fallback' ? effectiveFallbackGpus : undefined,
+                    min_vram_gb: gpuStrategy === 'fallback' ? Number(minVramGb) || 0 : 0,
+                    auto_retry: Boolean(autoRetry),
+                    max_retries: autoRetry ? Math.max(1, Number(maxRetries) || 20) : 0,
+                    retry_interval: Math.max(15, Number(retryInterval) || 30),
+                  })
+                }
+                disabled={!canStart || !gpu || !!busy || switchingAccount}
+              >
                 <Power size={17} />
-                {busy === 'start' ? '正在申请…' : uncertain ? '正在确认状态…' : '申请开机'}
+                {busy === 'start' ? '正在申请…' : uncertain ? '正在确认状态…' : autoRetry ? '开始抢卡开机' : '申请开机'}
               </Button>
             )}
             {active && (
               <Button
                 onClick={() => {
-                  if (confirm('关闭机器将中断运行中的任务，确定关闭？')) action('stop');
+                  if (isWaitingCapacity || confirm('关闭机器将中断运行中的任务，确定关闭？')) action('stop');
                 }}
                 disabled={!!busy || uncertain}
               >
                 <Power size={17} />
-                {busy === 'stop' ? '正在关闭…' : '关闭机器'}
+                {busy === 'stop' ? '正在停止…' : isWaitingCapacity ? '停止抢卡' : '关闭机器'}
               </Button>
             )}
             {needsReset && (

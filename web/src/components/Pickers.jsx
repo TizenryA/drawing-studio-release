@@ -27,6 +27,8 @@ import { setLoraStrength, toggleLora, matchesLora, loraPickerRows } from '../lor
 import { injectTriggerIntoMossLayout } from '../mossLayout';
 import { seedvr2ResolutionOptions, seedvr2BatchOptions, seedvr2ColorOptions, videoCrfOptions, parseVideoCrf } from '../h3Video';
 import { classifyWorkflow, cleanModelName, workflowQuickSpec } from '../taskData';
+import SeedVR2Panel from './SeedVR2Panel';
+import { defaultSeedVR2Config, buildSeedVR2SubmitFields } from '../seedvr2Config';
 
 export function LoraPicker({ models, value, onChange, onClose, prompt, onPrompt, mossVariant = null }) {
   const [q, setQ] = useState('');
@@ -188,17 +190,19 @@ export function WorkflowPicker({ workflows, models, selectedId, onSelect, onClos
   }, [workflows, models, cat, q]);
 
   return (
-    <Modal title="选择工作流" onClose={onClose} wide>
-      <div className="search">
-        <Search size={17} />
-        <input placeholder="搜索工作流名称、路线A/B、INT8/BF16、MOSS…" value={q} onChange={e => setQ(e.target.value)} />
-      </div>
-      <div className="chips scroll" style={{ marginTop: '10px' }}>
-        {categories.map(([id, label]) => (
-          <button type="button" key={id} className={cat === id ? 'selected' : ''} onClick={() => setCat(id)}>
-            {label}
-          </button>
-        ))}
+    <Modal title="选择工作流" onClose={onClose} wide className="picker-modal">
+      <div className="picker-sticky-head">
+        <div className="search">
+          <Search size={17} />
+          <input placeholder="搜索工作流名称、路线A/B、INT8/BF16、MOSS…" value={q} onChange={e => setQ(e.target.value)} />
+        </div>
+        <div className="chips scroll" style={{ marginTop: '10px' }}>
+          {categories.map(([id, label]) => (
+            <button type="button" key={id} className={cat === id ? 'selected' : ''} onClick={() => setCat(id)}>
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="picker-card-list">
@@ -286,25 +290,27 @@ export function ModelPicker({ models, selectedId, onSelect, onClose, title = '�
   }, [models, q, family, onlyFav]);
 
   return (
-    <Modal title={title} onClose={onClose} wide>
-      <div className="row" style={{ gap: '8px' }}>
-        <div className="search">
-          <Search size={17} />
-          <input placeholder="搜索模型名称、底模家族、标签…" value={q} onChange={e => setQ(e.target.value)} />
+    <Modal title={title} onClose={onClose} wide className="picker-modal">
+      <div className="picker-sticky-head">
+        <div className="row" style={{ gap: '8px' }}>
+          <div className="search">
+            <Search size={17} />
+            <input placeholder="搜索模型名称、底模家族、标签…" value={q} onChange={e => setQ(e.target.value)} />
+          </div>
+          <Button className={onlyFav ? 'active-chip' : ''} onClick={() => setOnlyFav(v => !v)}>
+            <Star size={15} fill={onlyFav ? 'currentColor' : 'none'} />
+            收藏
+          </Button>
         </div>
-        <Button className={onlyFav ? 'active-chip' : ''} onClick={() => setOnlyFav(v => !v)}>
-          <Star size={15} fill={onlyFav ? 'currentColor' : 'none'} />
-          收藏
-        </Button>
-      </div>
 
-      <div className="chips scroll" style={{ marginTop: '10px' }}>
-        <button type="button" className={!family ? 'selected' : ''} onClick={() => setFamily('')}>全部家族</button>
-        {families.map(f => (
-          <button type="button" className={family === f ? 'selected' : ''} key={f} onClick={() => setFamily(f)}>
-            {f}
-          </button>
-        ))}
+        <div className="chips scroll" style={{ marginTop: '10px' }}>
+          <button type="button" className={!family ? 'selected' : ''} onClick={() => setFamily('')}>全部家族</button>
+          {families.map(f => (
+            <button type="button" className={family === f ? 'selected' : ''} key={f} onClick={() => setFamily(f)}>
+              {f}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="picker-card-list">
@@ -348,8 +354,9 @@ export function ModelPicker({ models, selectedId, onSelect, onClose, title = '�
 import { baseUpscale } from '../defaultParams.js';
 export { baseUpscale };
 
-export function UpscaleFields({ value, onChange, models, workflows }) {
+export function UpscaleFields({ value, onChange, models, workflows, runtime = null }) {
   const set = (key, v) => onChange({ ...value, [key]: v });
+  const isSeedvr2Ai = value.enabled && value.mode === 'ai' && (value.workflow || 'seedvr2') === 'seedvr2';
   return (
     <div className="stack">
       <div className="mode-options">
@@ -357,14 +364,26 @@ export function UpscaleFields({ value, onChange, models, workflows }) {
           ['off', '关闭', '保留原始尺寸'],
           ['fast', '快速放大', 'ESRGAN / UltraSharp 等超分模型'],
           ['hires', '高清重绘', '低降噪重绘，增强画面细节'],
-          ['ai', 'AI 精修', 'SeedVR2 / SUPIR 等自定义工作流'],
+          ['ai', 'AI 精修', 'SeedVR2 满血高清 / SUPIR 等精修工作流'],
         ].map(([v, n, d]) => (
           <label key={v} className={`choice ${value.mode === v ? 'selected' : ''}`}>
             <input
               type="radio"
               name="upscale-mode"
               checked={value.mode === v}
-              onChange={() => onChange({ ...value, mode: v, enabled: v !== 'off', workflow: v === 'ai' ? value.workflow || 'seedvr2' : value.workflow })}
+              onChange={() => {
+                const nextWf = v === 'ai' ? value.workflow || 'seedvr2' : value.workflow;
+                const nextSeedvr2 = v === 'ai' && (nextWf || 'seedvr2') === 'seedvr2'
+                  ? (value.seedvr2 || defaultSeedVR2Config('image', runtime))
+                  : value.seedvr2;
+                onChange({
+                  ...value,
+                  mode: v,
+                  enabled: v !== 'off',
+                  workflow: nextWf,
+                  ...(nextSeedvr2 ? { seedvr2: nextSeedvr2, resolution: nextSeedvr2.resolution } : {}),
+                });
+              }}
             />
             <span>
               <strong>{n}</strong>
@@ -375,21 +394,20 @@ export function UpscaleFields({ value, onChange, models, workflows }) {
       </div>
       {value.enabled && (
         <>
-          <div className="grid-two">
-            <NumberField label="放大倍率" value={value.scale} onChange={v => set('scale', v)} />
-            <NumberField label="Denoise" value={value.denoise} onChange={v => set('denoise', v)} />
-          </div>
-          <Field label="超分模型">
-            <select value={value.model} onChange={e => set('model', e.target.value)}>
-              <option value="">工作流默认</option>
-              {models.filter(m => ['upscale', 'upscale_models'].includes(m.kind)).map(m => (
-                <option key={m.id} value={m.id}>{m.name}</option>
-              ))}
-            </select>
-          </Field>
           {value.mode === 'ai' && (
             <Field label="精修工作流">
-              <select value={value.workflow} onChange={e => set('workflow', e.target.value)}>
+              <select
+                value={value.workflow || 'seedvr2'}
+                onChange={e => {
+                  const nextWf = e.target.value;
+                  const nextSeedvr2 = nextWf === 'seedvr2' ? (value.seedvr2 || defaultSeedVR2Config('image', runtime)) : value.seedvr2;
+                  onChange({
+                    ...value,
+                    workflow: nextWf,
+                    ...(nextSeedvr2 ? { seedvr2: nextSeedvr2, resolution: nextSeedvr2.resolution } : {}),
+                  });
+                }}
+              >
                 <option value="">选择工作流</option>
                 {workflows.map(w => (
                   <option key={w.id} value={w.id}>{w.name}</option>
@@ -397,23 +415,57 @@ export function UpscaleFields({ value, onChange, models, workflows }) {
               </select>
             </Field>
           )}
-          <div className="grid-two">
-            <NumberField label="目标宽度（可留空）" value={value.width} onChange={v => set('width', v)} />
-            <NumberField label="目标高度（可留空）" value={value.height} onChange={v => set('height', v)} />
-            <NumberField label="分块大小 Tile" value={value.tile_size} onChange={v => set('tile_size', v)} />
-          </div>
+          {isSeedvr2Ai ? (
+            <SeedVR2Panel
+              mode="image"
+              value={value.seedvr2 || value}
+              onChange={nextCfg => onChange({ ...value, resolution: nextCfg.resolution, seedvr2: nextCfg })}
+              models={models}
+              runtime={runtime}
+            />
+          ) : (
+            <>
+              <div className="grid-two">
+                <NumberField label="放大倍率" value={value.scale} onChange={v => set('scale', v)} />
+                <NumberField label="Denoise" value={value.denoise} onChange={v => set('denoise', v)} />
+              </div>
+              <Field label="超分模型">
+                <select value={value.model} onChange={e => set('model', e.target.value)}>
+                  <option value="">工作流默认</option>
+                  {models.filter(m => ['upscale', 'upscale_models'].includes(m.kind)).map(m => (
+                    <option key={m.id} value={m.id}>{m.name}</option>
+                  ))}
+                </select>
+              </Field>
+              <div className="grid-two">
+                <NumberField label="目标宽度（可留空）" value={value.width} onChange={v => set('width', v)} />
+                <NumberField label="目标高度（可留空）" value={value.height} onChange={v => set('height', v)} />
+                <NumberField label="分块大小 Tile" value={value.tile_size} onChange={v => set('tile_size', v)} />
+              </div>
+            </>
+          )}
         </>
       )}
     </div>
   );
 }
 
-export function UpscaleModal({ value, models, workflows, onClose, onApply, image, submit }) {
-  const [draft, setDraft] = useState({ ...baseUpscale, ...value });
+export function UpscaleModal({ value, models, workflows, runtime = null, onClose, onApply, image, submit }) {
+  const [draft, setDraft] = useState(() => {
+    const merged = { ...baseUpscale, ...value };
+    if (merged.mode === 'ai' && (merged.workflow || 'seedvr2') === 'seedvr2' && !merged.seedvr2) {
+      merged.workflow = 'seedvr2';
+      merged.seedvr2 = defaultSeedVR2Config('image', runtime);
+      merged.resolution = merged.seedvr2.resolution;
+    }
+    return merged;
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const isSeedvr2Ai = draft.enabled && draft.mode === 'ai' && (draft.workflow || 'seedvr2') === 'seedvr2';
+
   return (
-    <Modal title={image ? '图片超分' : '超分 / 高清修复'} onClose={onClose}>
+    <Modal title={image ? '图片超分 / AI 精修' : '超分 / 高清修复'} onClose={onClose} wide={isSeedvr2Ai}>
       {image && (
         <div className="source-image">
           <Cover src={image.thumbnail_url || image.url} />
@@ -423,7 +475,7 @@ export function UpscaleModal({ value, models, workflows, onClose, onApply, image
           </span>
         </div>
       )}
-      <UpscaleFields value={draft} onChange={setDraft} models={models} workflows={workflows} />
+      <UpscaleFields value={draft} onChange={setDraft} models={models} workflows={workflows} runtime={runtime} />
       {error && <p role="alert" className="error">{error}</p>}
       <div className="modal-footer">
         <Button onClick={onClose}>取消</Button>
@@ -437,13 +489,17 @@ export function UpscaleModal({ value, models, workflows, onClose, onApply, image
               return;
             }
             setBusy(true);
+            setError('');
             try {
               const ai = draft.mode === 'ai';
+              const targetWf = ai ? (draft.workflow || 'seedvr2') : '';
+              const seedvr2Fields = isSeedvr2Ai ? buildSeedVR2SubmitFields(draft.seedvr2 || draft, 'image') : {};
               await submit({
                 ...image.params,
-                mode: ai ? (draft.workflow === 'supir' ? 'supir' : 'seedvr2') : draft.mode === 'hires' ? 'hires' : 'upscale',
-                workflow: ai ? draft.workflow : '',
-                workflow_id: ai ? draft.workflow : '',
+                ...seedvr2Fields,
+                mode: ai ? (targetWf === 'supir' ? 'supir' : 'seedvr2') : draft.mode === 'hires' ? 'hires' : 'upscale',
+                workflow: targetWf,
+                workflow_id: targetWf,
                 input_image: image.url,
                 image_id: image.id,
                 parent_id: image.id,
@@ -459,22 +515,15 @@ export function UpscaleModal({ value, models, workflows, onClose, onApply, image
             }
           }}
         >
-          {busy ? '正在提交…' : image ? '开始超分' : '应用设置'}
+          {busy ? '正在提交…' : image ? (isSeedvr2Ai ? '开始 SeedVR2 精修' : '开始超分') : '应用设置'}
         </Button>
       </div>
     </Modal>
   );
 }
 
-export function VideoSeedVR2Modal({ video, runtime, onClose, submit }) {
-  const gpu = String(runtime?.actual_gpu || runtime?.gpu || '').toUpperCase();
-  const highVram = /G4|RTX\s*PRO\s*6000|A100|H100|H200/.test(gpu);
-  const [resolution, setResolution] = useState(1080);
-  const [blocksToSwap, setBlocksToSwap] = useState(highVram ? 0 : 16);
-  const [frameBatchSize, setFrameBatchSize] = useState(5);
-  const [temporalOverlap, setTemporalOverlap] = useState(2);
-  const [colorCorrection, setColorCorrection] = useState('lab');
-  const [videoCrf, setVideoCrf] = useState(parseVideoCrf(video?.params?.video_crf, 15));
+export function VideoSeedVR2Modal({ video, runtime, models = [], onClose, submit }) {
+  const [config, setConfig] = useState(() => defaultSeedVR2Config('video', runtime));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -482,6 +531,7 @@ export function VideoSeedVR2Modal({ video, runtime, onClose, submit }) {
     setBusy(true);
     setError('');
     try {
+      const sv2 = buildSeedVR2SubmitFields(config, 'video');
       await submit({
         mode: 'video_seedvr2',
         workflow: 'video-seedvr2',
@@ -490,16 +540,8 @@ export function VideoSeedVR2Modal({ video, runtime, onClose, submit }) {
         source_video_id: video.id,
         parent_id: video.id,
         prompt: video.params?.prompt || '',
-        resolution: Number(resolution),
-        frame_batch_size: Number(frameBatchSize),
-        temporal_overlap: Number(temporalOverlap),
-        color_correction: colorCorrection,
-        blocks_to_swap: Number(blocksToSwap),
-        swap_io_components: Number(blocksToSwap) > 0,
-        video_crf: Number(videoCrf),
+        ...sv2,
         free_gpu_before_run: true,
-        dit_model: 'seedvr2_ema_3b_fp8_e4m3fn.safetensors',
-        seedvr2_vae: 'ema_vae_fp16.safetensors',
         seed: -1,
         n: 1,
         batch_size: 1,
@@ -513,7 +555,7 @@ export function VideoSeedVR2Modal({ video, runtime, onClose, submit }) {
   };
 
   return (
-    <Modal title="SeedVR2 视频精修" onClose={onClose}>
+    <Modal title="SeedVR2 视频精修" onClose={onClose} wide>
       <div className="source-image">
         <Cover src={video.thumbnail_url || video.url} />
         <span>
@@ -522,46 +564,20 @@ export function VideoSeedVR2Modal({ video, runtime, onClose, submit }) {
         </span>
       </div>
       <div className="stack">
-        <Field label="目标短边分辨率">
-          <select aria-label="目标短边分辨率" value={resolution} onChange={e => setResolution(Number(e.target.value))}>
-            {seedvr2ResolutionOptions.map(([v, n]) => <option key={v} value={v}>{n}</option>)}
-          </select>
-        </Field>
-        <Field label="显存模式（BlockSwap）">
-          <select aria-label="显存模式" value={blocksToSwap} onChange={e => setBlocksToSwap(Number(e.target.value))}>
-            <option value={0}>0 · 全速模式（G4 96G / H100 80G / A100 40G 推荐）</option>
-            <option value={16}>16 · 均衡省显存（L4 24G 推荐）</option>
-            <option value={32}>32 · 极限省显存</option>
-          </select>
-        </Field>
-        <div className="grid-two">
-          <Field label="时序批大小">
-            <select aria-label="时序批大小" value={frameBatchSize} onChange={e => setFrameBatchSize(Number(e.target.value))}>
-              {seedvr2BatchOptions.map(([v, n]) => <option key={v} value={v}>{n}</option>)}
-            </select>
-          </Field>
-          <Field label="批次重叠帧">
-            <select aria-label="批次重叠帧" value={temporalOverlap} onChange={e => setTemporalOverlap(Number(e.target.value))}>
-              {[0, 1, 2, 4].map(v => <option key={v} value={v}>{v === 0 ? '0 帧（关闭）' : `${v} 帧${v === 2 ? '（推荐）' : ''}`}</option>)}
-            </select>
-          </Field>
-        </div>
-        <Field label="色彩校正">
-          <select aria-label="色彩校正" value={colorCorrection} onChange={e => setColorCorrection(e.target.value)}>
-            {seedvr2ColorOptions.map(([v, n]) => <option key={v} value={v}>{n}</option>)}
-          </select>
-        </Field>
-        <Field label="导出画质">
-          <select aria-label="导出画质" value={videoCrf} onChange={e => setVideoCrf(Number(e.target.value))}>
-            {videoCrfOptions.map(([v, n]) => <option key={v} value={v}>{n}</option>)}
-          </select>
-        </Field>
+        <SeedVR2Panel
+          mode="video"
+          value={config}
+          onChange={setConfig}
+          models={models}
+          runtime={runtime}
+          showCrf
+        />
         <p className="muted small">提交前会自动释放 GPU 上已加载的模型显存，并保留原视频帧率与音轨。</p>
       </div>
       {error && <p role="alert" className="error">{error}</p>}
       <div className="modal-footer">
         <Button onClick={onClose} disabled={busy}>取消</Button>
-        <Button primary disabled={busy} onClick={handleSubmit}>{busy ? '正在提交…' : '开始视频精修（1 段）'}</Button>
+        <Button primary disabled={busy} onClick={handleSubmit}>{busy ? '正在提交…' : `开始视频精修（→ ${config.resolution}p · 1 段）`}</Button>
       </div>
     </Modal>
   );

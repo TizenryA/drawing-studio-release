@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Search, Star, Download, Cloud, RefreshCw, ArrowUpRight, Pencil, Trash2, HardDrive, Upload, X, CheckSquare } from 'lucide-react';
+import { Search, Star, Download, Cloud, RefreshCw, ArrowUpRight, Pencil, Trash2, HardDrive, Upload, X, CheckSquare, ChevronDown, ChevronUp } from 'lucide-react';
 import { api, post, patch, remove, enc } from '../api';
 import { Button, IconButton, Field, NumberField, Cover, Empty, ErrorBox, Modal, TaskStatus, TaskProgress, taskStage, words, formatSize, Fold } from '../ui';
 
@@ -51,6 +51,7 @@ export default function Models({ models, settings, workflows, onUse, refresh, er
   const [actionError, setError] = useState('');
   const [edit, setEdit] = useState(null);
   const [workflowOpen, setWorkflowOpen] = useState(false);
+  const [syncQueueOpen, setSyncQueueOpen] = useState(false);
 
   const setIdPending = (id, on) => {
     setPendingIds(prev => {
@@ -175,32 +176,72 @@ export default function Models({ models, settings, workflows, onUse, refresh, er
         </div>
       </div>
 
-      {/* Active concurrent sync queue panel */}
-      {syncingModels.length > 0 && (
-        <section className="sync-queue-panel">
-          <div className="row between" style={{ marginBottom: '10px' }}>
-            <strong>同步队列（{syncingModels.length} 项进行中 / 排队 · 默认并发 2）</strong>
-            <span className="muted small">可继续点选其他模型加入队列</span>
-          </div>
-          <div className="stack" style={{ gap: '10px' }}>
-            {syncingModels.map(m => (
-              <div key={m.id} className="sync-queue-item">
-                <div className="row between" style={{ gap: '8px' }}>
-                  <span className="truncate"><strong>{m.name}</strong></span>
-                  <div className="row" style={{ gap: '6px' }}>
-                    <TaskStatus task={m} model />
-                    <Button className="mini-btn" onClick={() => modelAction(m.id, () => post(`/api/models/${enc(m.id)}/sync/cancel`))}>
-                      <X size={13} />
-                      取消
-                    </Button>
-                  </div>
-                </div>
-                <TaskProgress task={m} model />
+      {/* Active concurrent sync queue panel (collapsible + scrollable) */}
+      {syncingModels.length > 0 && (() => {
+        const activeDownloads = syncingModels.filter(m => ['downloading', 'verifying', 'syncing'].includes(taskStage(m)));
+        const queuedCount = syncingModels.length - activeDownloads.length;
+        const autoExpand = syncingModels.length <= 3;
+        const expanded = autoExpand || syncQueueOpen;
+        const visibleItems = expanded ? syncingModels : (activeDownloads.length > 0 ? activeDownloads : syncingModels.slice(0, 2));
+        return (
+          <section className="sync-queue-panel">
+            <div className="row between wrap" style={{ gap: '8px', marginBottom: '8px' }}>
+              <div className="row wrap" style={{ gap: '6px', alignItems: 'center' }}>
+                <strong>同步队列（共 {syncingModels.length} 项）</strong>
+                <span className="muted small">
+                  下载中 {activeDownloads.length} · 排队 {queuedCount}
+                </span>
               </div>
-            ))}
-          </div>
-        </section>
-      )}
+              {!autoExpand && (
+                <button
+                  type="button"
+                  className="project-toggle-btn"
+                  aria-expanded={syncQueueOpen}
+                  onClick={() => setSyncQueueOpen(v => !v)}
+                >
+                  {syncQueueOpen ? (
+                    <>
+                      <span>收起排队</span>
+                      <ChevronUp size={14} />
+                    </>
+                  ) : (
+                    <>
+                      <span>展开全部 ({syncingModels.length})</span>
+                      <ChevronDown size={14} />
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+            <div className={`sync-queue-list ${expanded ? 'scrollable' : ''}`}>
+              {visibleItems.map(m => (
+                <div key={m.id} className="sync-queue-item">
+                  <div className="row between" style={{ gap: '8px' }}>
+                    <span className="truncate"><strong>{m.name}</strong></span>
+                    <div className="row" style={{ gap: '6px', flexShrink: 0 }}>
+                      <TaskStatus task={m} model />
+                      <Button className="mini-btn" onClick={() => modelAction(m.id, () => post(`/api/models/${enc(m.id)}/sync/cancel`))}>
+                        <X size={13} />
+                        取消
+                      </Button>
+                    </div>
+                  </div>
+                  <TaskProgress task={m} model />
+                </div>
+              ))}
+            </div>
+            {!expanded && queuedCount > 0 && (
+              <button
+                type="button"
+                className="sync-queue-more"
+                onClick={() => setSyncQueueOpen(true)}
+              >
+                还有 {syncingModels.length - visibleItems.length} 项排队等待同步 · 点击展开滑动浏览
+              </button>
+            )}
+          </section>
+        );
+      })()}
 
       {/* Batch selection bar */}
       {batchMode && (

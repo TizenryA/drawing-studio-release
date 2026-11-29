@@ -259,3 +259,109 @@ class OAuthFlowManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.colab_path.is_file())
         finally:
             main.db, main.runtime, main.drive, main.oauth_flows = old_db, old_rt, old_dr, old_mgr
+
+    async def test_multi_colab_dynamic_accounts_and_legacy_account3_compat(self):
+        old_db, old_rt, old_dr, old_mgr = main.db, main.runtime, main.drive, main.oauth_flows
+        db = Database(self.root / 'studio.sqlite3')
+        db.save('settings', {
+            'id': 'main',
+            'password_hash': 'x:y',
+            'colab_credentials_file': str(self.colab_path),
+            'drive_credentials_file': str(self.drive_path),
+            'active_colab_account': 'default',
+        })
+        rt = Runtime(lambda: db.get('settings', 'main') or {})
+        dr = Drive(lambda: db.get('settings', 'main') or {})
+
+        def responder(method, url, **kwargs):
+            if method == 'POST' and url.endswith('/token'):
+                ref = (kwargs.get('data') or {}).get('refresh_token', '')
+                return FakeResponse(200, {'access_token': f'ya29.tok-{ref}', 'expires_in': 3600})
+            if method == 'GET' and 'userinfo' in url:
+                auth = (kwargs.get('headers') or {}).get('Authorization', '')
+                if 'ref-acc2' in auth:
+                    email = 'acc2@example.com'
+                elif 'ref-acc3' in auth:
+                    email = 'acc3@example.com'
+                else:
+                    email = 'main@example.com'
+                return FakeResponse(200, {'email': email})
+            raise AssertionError(f'Unexpected call: {method} {url}')
+
+        mgr = OAuthFlowManager(rt, dr, http_client_factory=lambda timeout=30: FakeAsyncClient(self.calls, responder))
+        main.db, main.runtime, main.drive, main.oauth_flows = db, rt, dr, mgr
+        try:
+            # Clean default public install starts with only 'default' (no hardcoded 'account3')
+            st0 = mgr.all_status()
+            self.assertEqual([a['id'] for a in st0['colab_accounts']], ['default'])
+
+            # Creating a new slot auto-picks account2 and persists label
+            created = mgr.create_colab_account(db, label='备用算力账号')
+            self.assertTrue(created['ok'])
+            self.assertEqual(created['account']['id'], 'account2')
+            self.assertEqual(created['account']['label'], '备用算力账号')
+
+            # Legacy colab-account3.json on disk is auto-discovered for backward compatibility
+            (self.root / 'colab-account3.json').write_text(json.dumps({
+                'client_id': 'cid-acc3-5678',
+                'refresh_token': '1//ref-acc3',
+                'account_email': 'acc3@example.com',
+            }))
+            ids = [a['id'] for a in mgr.all_status()['colab_accounts']]
+            self.assertIn('default', ids)
+            self.assertIn('account2', ids)
+            self.assertIn('account3', ids)
+
+            imp1 = await mgr.import_credentials('colab', {
+                'account_id': 'default',
+                'credential_json': {'client_id': 'cid-main-1234', 'refresh_token': '1//ref-main'},
+                'verify': True,
+            })
+            imp2 = await mgr.import_credentials('colab', {
+                'account_id': 'account2',
+                'credential_json': {'client_id': 'cid-acc2-5678', 'refresh_token': '1//ref-acc2'},
+                'verify': True,
+            })
+            self.assertEqual(imp1['account_email'], 'main@example.com')
+            self.assertEqual(imp2['account_email'], 'acc2@example.com')
+            self.assertTrue(self.colab_path.is_file())
+            self.assertTrue((self.root / 'colab-account2.json').is_file())
+
+            db.save('settings', {'id': 'main', 'active_colab_account': 'account2'})
+            self.assertEqual(rt.oauth.path.name, 'colab-account2.json')
+            st1 = mgr.all_status()
+            self.assertEqual(st1['active_colab_account'], 'account2')
+            self.assertEqual(st1['colab']['account_email'], 'acc2@example.com')
+            acc2_row = next(a for a in st1['colab_accounts'] if a['id'] == 'account2')
+            self.assertTrue(acc2_row['configured'])
+            self.assertTrue(acc2_row['active'])
+
+            # Deleting non-default slot removes its file & falls back active account to default
+            deleted = mgr.delete_colab_account(db, 'account2')
+            self.assertTrue(deleted['ok'])
+            self.assertEqual(deleted['active_colab_account'], 'default')
+            self.assertFalse((self.root / 'colab-account2.json').exists())
+            with self.assertRaises(ValueError):
+                mgr.delete_colab_account(db, 'default')
+
+            # Verify start_runtime 409 conflict does NOT pollute active_colab_account
+            rt.handle = {'state': 'ready', 'endpoint': 'ep-live', 'colab_account': 'default'}
+            import time
+            from .auth import Auth, digest
+            old_auth = main.auth
+            main.auth = Auth(db)
+            token_val = 'test-session-tok'
+            main.auth.sessions[digest(token_val)] = time.time() + 3600
+            try:
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='https://draw.example.com') as client:
+                    resp = await client.post(
+                        '/api/runtime/start',
+                        json={'gpu': 'G4', 'mode': 'temporary', 'account_id': 'account3'},
+                        cookies={'drawing_session': token_val},
+                    )
+                self.assertEqual(resp.status_code, 409)
+                self.assertEqual((db.get('settings', 'main') or {}).get('active_colab_account'), 'default')
+            finally:
+                main.auth = old_auth
+        finally:
+            main.db, main.runtime, main.drive, main.oauth_flows = old_db, old_rt, old_dr, old_mgr

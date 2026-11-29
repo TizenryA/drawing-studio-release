@@ -22,11 +22,23 @@ export default function OAuthPanel({ refresh, setNotice }) {
   const [statuses, setStatuses] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [activePurpose, setActivePurpose] = useState(null);
+  const [selectedColabAccount, setSelectedColabAccount] = useState('');
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+  const [showAddColab, setShowAddColab] = useState(false);
+  const [newColabLabel, setNewColabLabel] = useState('');
+  const [newColabId, setNewColabId] = useState('');
+  const [creatingAccount, setCreatingAccount] = useState(false);
+  const [deletingAccountId, setDeletingAccountId] = useState('');
 
   const loadStatus = useCallback(async () => {
     try {
       const data = await api('/api/oauth/status');
       setStatuses(data);
+      setSelectedColabAccount(prev => {
+        const list = data?.colab_accounts || [];
+        if (prev && list.some(x => x.id === prev)) return prev;
+        return data?.active_colab_account || list[0]?.id || 'default';
+      });
       setLoadError('');
     } catch (e) {
       setLoadError(e.message);
@@ -37,45 +49,186 @@ export default function OAuthPanel({ refresh, setNotice }) {
     loadStatus();
   }, [loadStatus]);
 
+  const colabAccounts = statuses?.colab_accounts || (statuses?.colab ? [{ id: 'default', label: '主账号 (default)', active: true, ...statuses.colab }] : []);
+  const activeColabAccountId = statuses?.active_colab_account || 'default';
+  const currentColabInfo = colabAccounts.find(x => x.id === selectedColabAccount) || statuses?.colab || null;
+
+  const activateColabAccount = async accountId => {
+    setSwitchingAccount(true);
+    setLoadError('');
+    try {
+      await post('/api/oauth/colab/active', { account_id: accountId });
+      setNotice?.(`已切换当前 Colab 算力账号为 ${accountId}`);
+      await loadStatus();
+      await refresh(['settings', 'runtime']);
+      window.dispatchEvent(new Event('studio:refresh'));
+    } catch (e) {
+      setLoadError(e.message);
+    } finally {
+      setSwitchingAccount(false);
+    }
+  };
+
+  const createColabAccount = async e => {
+    e.preventDefault();
+    setCreatingAccount(true);
+    setLoadError('');
+    try {
+      const payload = {};
+      if (newColabLabel.trim()) payload.label = newColabLabel.trim();
+      if (newColabId.trim()) payload.account_id = newColabId.trim();
+      const res = await post('/api/oauth/colab/accounts', payload);
+      const createdId = res?.account?.id || '';
+      if (createdId) setSelectedColabAccount(createdId);
+      setShowAddColab(false);
+      setNewColabLabel('');
+      setNewColabId('');
+      setActivePurpose('colab');
+      setNotice?.(`已创建 Colab 算力槽位 ${createdId || '新账号'}`);
+      await loadStatus();
+      await refresh(['settings', 'runtime']);
+      window.dispatchEvent(new Event('studio:refresh'));
+    } catch (err) {
+      setLoadError(err.message);
+    } finally {
+      setCreatingAccount(false);
+    }
+  };
+
+  const deleteColabAccount = async accountId => {
+    if (!accountId || accountId === 'default') return;
+    const label = colabAccounts.find(x => x.id === accountId)?.label || accountId;
+    if (!confirm(`确定删除 Colab 账号槽位「${label}」并清除对应本地凭据吗？`)) return;
+    setDeletingAccountId(accountId);
+    setLoadError('');
+    try {
+      const res = await remove('/api/oauth/colab/accounts/' + enc(accountId));
+      setSelectedColabAccount(res?.active_colab_account || 'default');
+      setNotice?.(`已删除 Colab 账号槽位 ${accountId}`);
+      await loadStatus();
+      await refresh(['settings', 'runtime']);
+      window.dispatchEvent(new Event('studio:refresh'));
+    } catch (err) {
+      setLoadError(err.message);
+    } finally {
+      setDeletingAccountId('');
+    }
+  };
+
   return (
     <section className="stack">
       <div className="row between wrap" style={{ gap: '8px' }}>
         <div>
           <h3>账号授权（Google Colab / Google Drive）</h3>
           <p className="muted small">
-            支持零公网回调 PKCE 授权、同源 HTTPS 弹窗回调，或直接导入已有凭据 JSON。凭据仅以 0600 权限保存在服务端本地。
+            支持零公网回调 PKCE 授权、同源 HTTPS 弹窗回调，或直接导入已有凭据 JSON。Colab 支持主账号及按需新增多账号槽位，关机状态下可随时切换。
           </p>
         </div>
-        <Button className="mini-btn" onClick={loadStatus}>
-          <RefreshCw size={13} />
-          刷新状态
-        </Button>
+        <div className="row wrap" style={{ gap: '8px' }}>
+          <Button className="mini-btn" onClick={() => setShowAddColab(v => !v)}>
+            {showAddColab ? '收起新增' : '+ 新增 Colab 账号'}
+          </Button>
+          {selectedColabAccount && selectedColabAccount !== 'default' && (
+            <Button
+              className="mini-btn"
+              disabled={deletingAccountId === selectedColabAccount}
+              onClick={() => deleteColabAccount(selectedColabAccount)}
+            >
+              {deletingAccountId === selectedColabAccount ? '删除中…' : `删除槽位 (${selectedColabAccount})`}
+            </Button>
+          )}
+          <Button className="mini-btn" onClick={loadStatus}>
+            <RefreshCw size={13} />
+            刷新状态
+          </Button>
+        </div>
       </div>
+
+      {showAddColab && (
+        <form className="oauth-add-form" onSubmit={createColabAccount}>
+          <div className="row wrap" style={{ gap: '8px', alignItems: 'flex-end' }}>
+            <label className="stack" style={{ flex: '1 1 180px', gap: '4px' }}>
+              <small className="muted">账号备注名（可选）</small>
+              <input
+                type="text"
+                placeholder="例如：备用 Colab Pro / 副号"
+                value={newColabLabel}
+                onChange={e => setNewColabLabel(e.target.value)}
+                disabled={creatingAccount}
+              />
+            </label>
+            <label className="stack" style={{ flex: '1 1 160px', gap: '4px' }}>
+              <small className="muted">槽位 ID（可选，自动生成 account2…）</small>
+              <input
+                type="text"
+                placeholder="如 work2（字母/数字/-/_）"
+                value={newColabId}
+                onChange={e => setNewColabId(e.target.value)}
+                disabled={creatingAccount}
+              />
+            </label>
+            <Button primary type="submit" disabled={creatingAccount}>
+              {creatingAccount ? '创建中…' : '确认添加槽位'}
+            </Button>
+          </div>
+        </form>
+      )}
 
       <ErrorBox error={loadError} retry={loadStatus} />
 
       <div className="oauth-grid">
-        {['colab', 'drive'].map(purpose => (
-          <OAuthAccountCard
-            key={purpose}
-            purpose={purpose}
-            meta={PURPOSE_META[purpose]}
-            info={statuses?.[purpose] || null}
-            expanded={activePurpose === purpose}
-            onToggle={() => setActivePurpose(cur => (cur === purpose ? null : purpose))}
-            onReload={async () => {
-              await loadStatus();
-              await refresh(['settings', 'runtime']);
-            }}
-            setNotice={setNotice}
-          />
-        ))}
+        <OAuthAccountCard
+          key={`colab-${selectedColabAccount || 'default'}`}
+          purpose="colab"
+          meta={PURPOSE_META.colab}
+          info={currentColabInfo}
+          accountId={selectedColabAccount || activeColabAccountId}
+          colabAccounts={colabAccounts}
+          activeColabAccountId={activeColabAccountId}
+          onSelectColabAccount={setSelectedColabAccount}
+          onActivateColabAccount={activateColabAccount}
+          switchingAccount={switchingAccount}
+          expanded={activePurpose === 'colab'}
+          onToggle={() => setActivePurpose(cur => (cur === 'colab' ? null : 'colab'))}
+          onReload={async () => {
+            await loadStatus();
+            await refresh(['settings', 'runtime']);
+          }}
+          setNotice={setNotice}
+        />
+        <OAuthAccountCard
+          key="drive"
+          purpose="drive"
+          meta={PURPOSE_META.drive}
+          info={statuses?.drive || null}
+          expanded={activePurpose === 'drive'}
+          onToggle={() => setActivePurpose(cur => (cur === 'drive' ? null : 'drive'))}
+          onReload={async () => {
+            await loadStatus();
+            await refresh(['settings', 'runtime']);
+          }}
+          setNotice={setNotice}
+        />
       </div>
     </section>
   );
 }
 
-function OAuthAccountCard({ purpose, meta, info, expanded, onToggle, onReload, setNotice }) {
+function OAuthAccountCard({
+  purpose,
+  meta,
+  info,
+  accountId,
+  colabAccounts = [],
+  activeColabAccountId = 'default',
+  onSelectColabAccount,
+  onActivateColabAccount,
+  switchingAccount = false,
+  expanded,
+  onToggle,
+  onReload,
+  setNotice,
+}) {
   const [mode, setMode] = useState('manual');
   const [clientId, setClientId] = useState('');
   const [clientSecret, setClientSecret] = useState('');
@@ -156,12 +309,17 @@ function OAuthAccountCard({ purpose, meta, info, expanded, onToggle, onReload, s
     }
   };
 
+  const isColab = purpose === 'colab';
+  const accountParam = isColab && accountId ? { account_id: accountId } : {};
+  const accountQuery = isColab && accountId ? `?account_id=${enc(accountId)}` : '';
+
   const startManual = async () => {
     setBusy('start');
     setError('');
     try {
       const res = await post(`/api/oauth/${enc(purpose)}/start`, {
         flow_mode: 'manual',
+        ...accountParam,
         ...(clientId.trim() ? { client_id: clientId.trim() } : {}),
         ...(clientSecret.trim() ? { client_secret: clientSecret.trim() } : {}),
         ...(redirectUri.trim() ? { redirect_uri: redirectUri.trim() } : {}),
@@ -209,6 +367,7 @@ function OAuthAccountCard({ purpose, meta, info, expanded, onToggle, onReload, s
     try {
       const res = await post(`/api/oauth/${enc(purpose)}/start`, {
         flow_mode: 'web_callback',
+        ...accountParam,
         ...(clientId.trim() ? { client_id: clientId.trim() } : {}),
         ...(clientSecret.trim() ? { client_secret: clientSecret.trim() } : {}),
       });
@@ -232,10 +391,11 @@ function OAuthAccountCard({ purpose, meta, info, expanded, onToggle, onReload, s
       const res = await post(`/api/oauth/${enc(purpose)}/import`, {
         credential_json: parsed,
         verify: verifyImport,
+        ...accountParam,
       });
       setCredJson('');
       setProbeMsg(`凭据已导入${res.account_email ? `（${res.account_email}）` : ''}`);
-      setNotice?.(`${purpose.toUpperCase()} 凭据已导入并保存`);
+      setNotice?.(`${purpose.toUpperCase()}${isColab && accountId ? ` (${accountId})` : ''} 凭据已导入并保存`);
       await onReload();
     } catch (e) {
       setError(e.message);
@@ -249,7 +409,7 @@ function OAuthAccountCard({ purpose, meta, info, expanded, onToggle, onReload, s
     setError('');
     setProbeMsg('');
     try {
-      const res = await post(`/api/oauth/${enc(purpose)}/test`);
+      const res = await post(`/api/oauth/${enc(purpose)}/test${accountQuery}`);
       setProbeMsg(res.message || '连通性测试通过');
       await onReload();
     } catch (e) {
@@ -260,14 +420,14 @@ function OAuthAccountCard({ purpose, meta, info, expanded, onToggle, onReload, s
   };
 
   const disconnect = async () => {
-    if (!confirm(`确定解绑 ${meta.title}？这将删除服务端保存的 ${info?.path_hint || purpose + '.json'} 凭据文件。`)) return;
+    if (!confirm(`确定解绑 ${meta.title}${isColab && accountId ? `（${accountId}）` : ''}？这将删除服务端保存的 ${info?.path_hint || purpose + '.json'} 凭据文件。`)) return;
     setBusy('disconnect');
     setError('');
     setProbeMsg('');
     try {
-      await remove(`/api/oauth/${enc(purpose)}`);
+      await remove(`/api/oauth/${enc(purpose)}${accountQuery}`);
       setFlow(null);
-      setNotice?.(`已解绑 ${purpose.toUpperCase()}`);
+      setNotice?.(`已解绑 ${purpose.toUpperCase()}${isColab && accountId ? ` (${accountId})` : ''}`);
       await onReload();
     } catch (e) {
       setError(e.message);
@@ -291,7 +451,52 @@ function OAuthAccountCard({ purpose, meta, info, expanded, onToggle, onReload, s
         <Status state={configured ? 'ready' : 'off'} label={configured ? '已授权' : '未授权'} />
       </div>
 
+      {isColab && colabAccounts.length > 0 && (
+        <div className="stack" style={{ gap: '6px' }}>
+          <div className="oauth-tabs" role="tablist" aria-label="Colab 算力账号槽位">
+            {colabAccounts.map(acc => {
+              const isSelected = acc.id === accountId;
+              const isActive = acc.id === activeColabAccountId;
+              return (
+                <button
+                  key={acc.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={isSelected ? 'selected' : ''}
+                  onClick={() => {
+                    onSelectColabAccount?.(acc.id);
+                    setError('');
+                    setProbeMsg('');
+                    setFlow(null);
+                  }}
+                >
+                  {acc.label || acc.id}
+                  {isActive ? ' · 当前使用' : ''}
+                  {acc.configured ? ' ✓' : ' (未绑定)'}
+                </button>
+              );
+            })}
+          </div>
+          {accountId && accountId !== activeColabAccountId && (
+            <div className="row between wrap" style={{ gap: '8px' }}>
+              <small className="muted">
+                当前正在查看槽位 <code>{accountId}</code>（未设为默认开机账号）
+              </small>
+              <Button
+                className="mini-btn"
+                disabled={switchingAccount || !configured}
+                onClick={() => onActivateColabAccount?.(accountId)}
+              >
+                {switchingAccount ? '切换中…' : `设为当前算力账号 (${accountId})`}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="oauth-meta">
+        {isColab && accountId && <span>槽位：{info?.label || accountId}</span>}
         {info?.account_email && <span>账号：{info.account_email}</span>}
         <span>客户端：{info?.client_id_preview || '未配置'}</span>
         <span>文件：{info?.path_hint || `${purpose}.json`}</span>

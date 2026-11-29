@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
-from .runtime import AdapterError, private_json
+from .runtime import AdapterError, DEFAULT_COLAB_ACCOUNT_ID, normalize_colab_account_id, private_json
 
 GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
@@ -150,11 +150,21 @@ class OAuthFlowManager:
             raise AdapterError(f'{purpose} 模块尚未初始化')
         return adapter
 
-    def _oauth(self, purpose: str):
-        return self._adapter(purpose).oauth
+    def _oauth(self, purpose: str, account_id: str | None = None):
+        oauth = self._adapter(purpose).oauth
+        if purpose == 'colab' and account_id is not None:
+            return oauth.for_account(account_id)
+        return oauth
 
-    def _read_record(self, purpose: str) -> dict | None:
-        oauth = self._oauth(purpose)
+    def _resolve_account_id(self, purpose: str, account_id: str | None = None) -> str | None:
+        if purpose != 'colab':
+            return None
+        if account_id is None or str(account_id).strip() == '':
+            return self._adapter('colab').oauth.active_account_id
+        return normalize_colab_account_id(account_id)
+
+    def _read_record(self, purpose: str, account_id: str | None = None) -> dict | None:
+        oauth = self._oauth(purpose, account_id=account_id)
         try:
             if not oauth.path.is_file():
                 return None
@@ -192,10 +202,93 @@ class OAuthFlowManager:
             self.runtime._quota = None
             self.runtime._quota_checked = 0.0
 
-    def status(self, purpose: str, *, callback_url: str | None = None) -> dict:
+    def _account_label(self, account_id: str, rec: dict | None = None) -> str:
+        rec = rec or {}
+        if rec.get('label'):
+            return str(rec['label']).strip()
+        settings = self.runtime.settings() if self.runtime is not None else {}
+        for item in (settings.get('colab_accounts') or []):
+            if isinstance(item, dict) and item.get('id') == account_id and item.get('label'):
+                return str(item['label']).strip()
+        if account_id == DEFAULT_COLAB_ACCOUNT_ID:
+            return '主账号'
+        return account_id
+
+    def colab_accounts(self, *, callback_url: str | None = None) -> list[dict]:
+        base_oauth = self._adapter('colab').oauth
+        ids = base_oauth.list_colab_account_ids()
+        active_id = base_oauth.active_account_id
+        rows = []
+        for aid in ids:
+            st = self.status('colab', callback_url=callback_url, account_id=aid)
+            st['id'] = aid
+            st['label'] = self._account_label(aid, self._read_record('colab', account_id=aid))
+            st['active'] = (aid == active_id)
+            rows.append(st)
+        return rows
+
+    def create_colab_account(self, db, *, account_id: str | None = None, label: str | None = None, callback_url: str | None = None) -> dict:
+        settings = self.runtime.settings() if self.runtime is not None else {}
+        base_oauth = self._adapter('colab').oauth
+        existing_ids = set(base_oauth.list_colab_account_ids())
+        raw_id = str(account_id or '').strip()
+        if raw_id:
+            aid = normalize_colab_account_id(raw_id)
+            if aid == DEFAULT_COLAB_ACCOUNT_ID and not label:
+                raise ValueError('主账号 (default) 已存在')
+        else:
+            idx = 2
+            while f'account{idx}' in existing_ids:
+                idx += 1
+            aid = f'account{idx}'
+
+        clean_label = str(label or '').strip() or (self._account_label(aid, self._read_record('colab', account_id=aid)))
+        meta = [dict(x) for x in (settings.get('colab_accounts') or []) if isinstance(x, dict) and x.get('id')]
+        entry = next((x for x in meta if x.get('id') == aid), None)
+        created = aid not in existing_ids
+        if entry:
+            entry['label'] = clean_label
+        else:
+            meta.append({'id': aid, 'label': clean_label})
+        db.save('settings', {'id': 'main', 'colab_accounts': meta})
+
+        rec = self._read_record('colab', account_id=aid)
+        if isinstance(rec, dict) and str(label or '').strip():
+            rec['label'] = clean_label
+            private_json(base_oauth.path_for(aid), rec)
+
+        accounts = self.colab_accounts(callback_url=callback_url)
+        account = next((a for a in accounts if a['id'] == aid), self.status('colab', callback_url=callback_url, account_id=aid))
+        return {'ok': True, 'created': created, 'account': account, 'colab_accounts': accounts}
+
+    def delete_colab_account(self, db, account_id: str, *, callback_url: str | None = None) -> dict:
+        aid = normalize_colab_account_id(account_id)
+        if aid == DEFAULT_COLAB_ACCOUNT_ID:
+            raise ValueError('主账号 (default) 不可删除，如需解绑请使用“解绑”按钮')
+        settings = self.runtime.settings() if self.runtime is not None else {}
+        base_oauth = self._adapter('colab').oauth
+        base_oauth.path_for(aid).unlink(missing_ok=True)
+        meta = [
+            dict(x) for x in (settings.get('colab_accounts') or [])
+            if isinstance(x, dict) and x.get('id') and x.get('id') != aid
+        ]
+        patch = {'id': 'main', 'colab_accounts': meta}
+        if (settings.get('active_colab_account') or DEFAULT_COLAB_ACCOUNT_ID) == aid:
+            patch['active_colab_account'] = DEFAULT_COLAB_ACCOUNT_ID
+        db.save('settings', patch)
+        self._invalidate_caches('colab')
+        return {
+            'ok': True,
+            'deleted_account_id': aid,
+            'active_colab_account': (db.get('settings', 'main') or {}).get('active_colab_account') or DEFAULT_COLAB_ACCOUNT_ID,
+            'colab_accounts': self.colab_accounts(callback_url=callback_url),
+        }
+
+    def status(self, purpose: str, *, callback_url: str | None = None, account_id: str | None = None) -> dict:
         purpose = validate_purpose(purpose)
-        oauth = self._oauth(purpose)
-        rec = self._read_record(purpose) or {}
+        aid = self._resolve_account_id(purpose, account_id)
+        oauth = self._oauth(purpose, account_id=aid)
+        rec = self._read_record(purpose, account_id=aid) or {}
         env_cid, _ = self._env_client(purpose)
         client_id = str(rec.get('client_id') or '').strip()
         has_refresh = bool(str(rec.get('refresh_token') or '').strip())
@@ -207,7 +300,7 @@ class OAuthFlowManager:
             scopes = scopes.split()
         elif not isinstance(scopes, list):
             scopes = []
-        return {
+        result = {
             'purpose': purpose,
             'configured': bool(oauth.path.is_file() and client_id and has_refresh),
             'has_client_id': bool(client_id or env_cid),
@@ -226,25 +319,36 @@ class OAuthFlowManager:
             'callback_url': callback_url or f'/api/oauth/{purpose}/callback',
             'env_client_configured': bool(env_cid),
         }
+        if purpose == 'colab':
+            result['account_id'] = aid
+            result['label'] = self._account_label(aid, rec)
+        return result
 
     def all_status(self, request=None) -> dict:
+        colab_cb = resolve_callback_url(request, 'colab')
+        drive_cb = resolve_callback_url(request, 'drive')
+        base_oauth = self._adapter('colab').oauth
         return {
-            purpose: self.status(purpose, callback_url=resolve_callback_url(request, purpose))
-            for purpose in VALID_PURPOSES
+            'colab': self.status('colab', callback_url=colab_cb),
+            'drive': self.status('drive', callback_url=drive_cb),
+            'active_colab_account': base_oauth.active_account_id,
+            'colab_accounts': self.colab_accounts(callback_url=colab_cb),
         }
 
     def start(self, purpose: str, payload: dict | None = None, *, callback_url: str | None = None) -> dict:
         purpose = validate_purpose(purpose)
         self._prune_flows()
         data = payload if isinstance(payload, dict) else {}
-        existing = self._read_record(purpose) or {}
+        aid = self._resolve_account_id(purpose, data.get('account_id'))
+        existing = self._read_record(purpose, account_id=aid) or {}
+        fallback_default = self._read_record(purpose, account_id=DEFAULT_COLAB_ACCOUNT_ID) if (purpose == 'colab' and aid != DEFAULT_COLAB_ACCOUNT_ID) else {}
         env_cid, env_secret = self._env_client(purpose)
 
         parsed = parse_client_config(data.get('client_json')) if data.get('client_json') else {'client_id': '', 'client_secret': '', 'redirect_uris': []}
         req_cid = str(data.get('client_id') or '').strip()
         req_secret = str(data.get('client_secret') or '').strip()
 
-        client_id = parsed['client_id'] or req_cid or env_cid or str(existing.get('client_id') or '').strip()
+        client_id = parsed['client_id'] or req_cid or env_cid or str(existing.get('client_id') or '').strip() or str((fallback_default or {}).get('client_id') or '').strip()
         if not client_id:
             raise ValueError(f'请先填写或导入 {purpose.upper()} 的 Google OAuth Client ID（或在环境变量配置）')
 
@@ -253,10 +357,12 @@ class OAuthFlowManager:
             client_secret = parsed['client_secret'] or req_secret
             if not client_secret and client_id == existing.get('client_id'):
                 client_secret = str(existing.get('client_secret') or '').strip()
+            if not client_secret and client_id == (fallback_default or {}).get('client_id'):
+                client_secret = str((fallback_default or {}).get('client_secret') or '').strip()
             if not client_secret and client_id == env_cid:
                 client_secret = env_secret
         else:
-            client_secret = env_secret or str(existing.get('client_secret') or '').strip()
+            client_secret = env_secret or str(existing.get('client_secret') or '').strip() or str((fallback_default or {}).get('client_secret') or '').strip()
 
         flow_mode = str(data.get('flow_mode') or 'manual').strip().lower()
         if flow_mode not in ('manual', 'web_callback'):
@@ -283,6 +389,8 @@ class OAuthFlowManager:
         self._flows[flow_id] = {
             'flow_id': flow_id,
             'purpose': purpose,
+            'account_id': aid,
+            'label': str(data.get('label') or '').strip(),
             'flow_mode': flow_mode,
             'client_id': client_id,
             'client_secret': client_secret,
@@ -310,6 +418,7 @@ class OAuthFlowManager:
         return {
             'flow_id': flow_id,
             'purpose': purpose,
+            'account_id': aid,
             'flow_mode': flow_mode,
             'auth_url': f'{GOOGLE_AUTH_URL}?{query}',
             'redirect_uri': redirect_uri,
@@ -394,7 +503,8 @@ class OAuthFlowManager:
         if not access_token:
             raise AdapterError('Google 未返回 access_token')
 
-        existing = self._read_record(purpose) or {}
+        aid = flow.get('account_id') if purpose == 'colab' else None
+        existing = self._read_record(purpose, account_id=aid) or {}
         refresh_token = str(token_data.get('refresh_token') or '').strip()
         if not refresh_token and existing.get('client_id') == flow['client_id']:
             refresh_token = str(existing.get('refresh_token') or '').strip()
@@ -415,20 +525,26 @@ class OAuthFlowManager:
         }
         if flow['client_secret']:
             record['client_secret'] = flow['client_secret']
+        if purpose == 'colab' and flow.get('label'):
+            record['label'] = flow['label']
+        elif purpose == 'colab' and existing.get('label'):
+            record['label'] = existing['label']
 
-        oauth = self._oauth(purpose)
+        oauth = self._oauth(purpose, account_id=aid)
         private_json(oauth.path, record)
         self._invalidate_caches(purpose)
         return {
             'ok': True,
             'purpose': purpose,
+            'account_id': aid,
             'account_email': email,
-            'status': self.status(purpose),
+            'status': self.status(purpose, account_id=aid),
         }
 
     async def import_credentials(self, purpose: str, payload: dict | None = None) -> dict:
         purpose = validate_purpose(purpose)
         data = payload if isinstance(payload, dict) else {}
+        aid = self._resolve_account_id(purpose, data.get('account_id'))
         raw_cred = data.get('credential_json') if 'credential_json' in data else data
         parsed = json.loads(raw_cred) if isinstance(raw_cred, str) else raw_cred
         if not isinstance(parsed, dict):
@@ -440,6 +556,7 @@ class OAuthFlowManager:
         if not client_id or not refresh_token:
             raise ValueError('凭据 JSON 必须包含有效的 client_id 与 refresh_token')
 
+        label = str(data.get('label') or parsed.get('label') or '').strip()
         record = {
             'client_id': client_id,
             'refresh_token': refresh_token,
@@ -450,6 +567,8 @@ class OAuthFlowManager:
         }
         if client_secret:
             record['client_secret'] = client_secret
+        if purpose == 'colab' and label:
+            record['label'] = label
 
         verify = data.get('verify', True) is not False
         if verify:
@@ -479,22 +598,24 @@ class OAuthFlowManager:
             if parsed.get('expires_at'):
                 record['expires_at'] = parsed['expires_at']
 
-        oauth = self._oauth(purpose)
+        oauth = self._oauth(purpose, account_id=aid)
         private_json(oauth.path, record)
         self._invalidate_caches(purpose)
         return {
             'ok': True,
             'purpose': purpose,
+            'account_id': aid,
             'verified': verify,
             'account_email': record.get('account_email', ''),
-            'status': self.status(purpose),
+            'status': self.status(purpose, account_id=aid),
         }
 
-    async def test_connection(self, purpose: str) -> dict:
+    async def test_connection(self, purpose: str, account_id: str | None = None) -> dict:
         purpose = validate_purpose(purpose)
-        oauth = self._oauth(purpose)
+        aid = self._resolve_account_id(purpose, account_id)
+        oauth = self._oauth(purpose, account_id=aid)
         token = await oauth.token(force=True)
-        rec = self._read_record(purpose) or {}
+        rec = self._read_record(purpose, account_id=aid) or {}
 
         if purpose == 'drive':
             try:
@@ -524,7 +645,7 @@ class OAuthFlowManager:
                 'status': self.status('drive'),
             }
 
-        info = await self.runtime.gpus()
+        info = await self.runtime.gpus(account_id=aid)
         if not rec.get('account_email'):
             email = await self._fetch_userinfo(token)
             if email and oauth.path.is_file():
@@ -538,21 +659,24 @@ class OAuthFlowManager:
         return {
             'ok': True,
             'purpose': 'colab',
+            'account_id': aid,
             'account_email': rec.get('account_email', ''),
             'balance': balance,
             'consumption_rate': rate,
             'gpus': gpus,
             'message': f'Colab 连通正常（可用 GPU：{gpu_summary} · 余额 {balance if balance is not None else "—"} CU）',
-            'status': self.status('colab'),
+            'status': self.status('colab', account_id=aid),
         }
 
-    def disconnect(self, purpose: str) -> dict:
+    def disconnect(self, purpose: str, account_id: str | None = None) -> dict:
         purpose = validate_purpose(purpose)
-        oauth = self._oauth(purpose)
+        aid = self._resolve_account_id(purpose, account_id)
+        oauth = self._oauth(purpose, account_id=aid)
         oauth.path.unlink(missing_ok=True)
         self._invalidate_caches(purpose)
         return {
             'ok': True,
             'purpose': purpose,
-            'status': self.status(purpose),
+            'account_id': aid,
+            'status': self.status(purpose, account_id=aid),
         }

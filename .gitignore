@@ -11,3 +11,10 @@ web/node_modules/
 web/dist/
 web/dist-demo/
 artifacts/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.jks
+*.keystore
+keystore.env

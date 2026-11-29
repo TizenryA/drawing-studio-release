@@ -68,3 +68,18 @@ test('allocation_unknown, off, and ready states map cleanly', () => {
   assert.equal(ready.showMemory, true);
   assert.equal(ready.memoryPercent, 25);
 });
+
+test('waiting_for_capacity exposes active cancelable wait state without memory or reset', () => {
+  const waiting = getMachineViewState({
+    state: 'waiting_for_capacity',
+    gpu: 'G4',
+    message: 'G4 暂无空闲算力，28 秒后第 2/21 次抢卡',
+    memory_used: null,
+  });
+  assert.equal(waiting.isWaitingCapacity, true);
+  assert.equal(waiting.active, true);
+  assert.equal(waiting.canStart, false);
+  assert.equal(waiting.needsReset, false);
+  assert.equal(waiting.showMemory, false);
+  assert.equal(waiting.statusSubtitle, 'G4 暂无空闲算力，28 秒后第 2/21 次抢卡');
+});

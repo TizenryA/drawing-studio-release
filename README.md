@@ -1,4 +1,4 @@
-# Drawing Studio (`v1.0.44`)
+# Drawing Studio (`v1.0.45`)
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
 [![Live Preview](https://img.shields.io/badge/Demo-%E5%9C%A8%E7%BA%BF%E5%89%8D%E7%AB%AF%E9%A2%84%E8%A7%88-0ea5e9.svg)](https://tizenrya.github.io/drawing-studio-release/)
@@ -77,7 +77,7 @@
   - 图库内置 **首/尾帧提取** 与 **多段视频拼接**：在图库勾选多段视频按顺序合并，可设置重叠裁剪帧数（按 24fps 基准换算，兼容 24/48/60fps 片段），实现路线 B 分段长视频无痕合片。
 - **SeedVR2 AI 精修（单图 & 视频）**：
   - 支持图生图/文生图结束后自动衔接 `seedvr2` 单图 AI 精修（放大并修复皮肤/纹理细节）。
-  - 提供独立 `video-seedvr2` 视频精修面板，支持短边分辨率（`128..4096` 偶数）、最大边限制、`4k+1` 时序批帧（`1..65`）、批次重叠帧、色彩校正（`lab` / `wavelet` / `hsv` / `adain` 等）与 `blocks_to_swap` 显存卸载控制。
+  - 提供独立 `video-seedvr2` 与单图 `SeedVR2Panel` 精修面板，内置 **Full-HD 高清（`full_hd`）/ 均衡（`balanced`）/ 低显存（`low_vram`）** 一键预设、短边分辨率（`128..4096` 偶数）、最大边限制、`4k+1` 时序批帧（`1..65`）、批次重叠帧、色彩校正（`lab` / `wavelet` / `hsv` / `adain` 等）、`blocks_to_swap` 显存卸载控制与交互式参数文档浮窗。
 
 ### 3. 三层分级图库与 Google Drive 项目同步
 
@@ -93,9 +93,10 @@
 
 ### 4. Colab GPU 调度、模型按需同步与并发控制
 
-- **GPU 生命周期与安全防护**：
-  - 通过原子占位锁防止快速连点或并发请求同时申请两台 GPU；若开机或释放遭遇超时/网络抖动，进入 `allocation_unknown` 待协调状态并保留句柄，避免盲目重开造成多余扣费。
-  - 实时统计本次运行时长、剩余 CU 余额与小时烧钱速率，估算或核对本次会话实际 CU 消耗；`v1.0.42` 加强了 Colab 实例被后台回收或 Jupyter 通道失联的自动探测与计数冻结。
+- **GPU 生命周期、多账号切换与自动排队抢卡**：
+  - 通过原子占位锁防止快速连点或并发请求同时申请两台 GPU；支持在 **设置 → 账号授权** 按需新增/删除多个 Colab 算力账号槽位（如备用 Colab Pro 号），关机状态下可在机器页或设置页自由切换，运行中自动锁定防串号。
+  - **原生自动排队抢卡与防降级策略**：机器页支持「仅抢指定卡（严格不降级）」与「自动轮询候选卡 + 最低显存安全下限（`G4 96GB / H100 80GB / A100 40GB / L4 24GB / T4 16GB`）」，按需开启「无空闲卡时自动排队抢卡」（默认关闭）。遇到机房暂无空闲（`NO_RUNTIMES / 503`）时先向 Colab `/tun/m/assignments` 核对已有实例再按间隔探测，遇到配额耗尽或授权过期立即停止，排队中可随时一键「停止抢卡」秒级中断。
+  - 若开机或释放遭遇超时/网络抖动，进入 `allocation_unknown` 待协调状态并保留句柄，避免盲目重开造成多余扣费；实时统计本次运行时长、剩余 CU 余额与小时消耗速率，并在实例被 Colab 回收或断连时自动冻结运行计时与显存指标。
 - **模型管理与 2 路并发断点续传**：
   - 支持扫描 Drive `DrawingStudio/models/` 下 13 个标准分类目录，在网页端维护模型家族、封面、标签、触发词、推荐权重与默认参数。
   - 推理前根据 ComfyUI `/object_info` 精确核查所需文件是否已在 GPU 就绪，只对缺失权重发起 Drive 直连下载；使用 **2 路并发信号量**、`.part` 断点续传与 MD5/大小校验，支持在界面随时取消排队或下载中的任务（保留 `.part` 供下次续传）。
@@ -179,6 +180,20 @@ python3 ops/import_workflows.py --dry-run
 python3 ops/import_workflows.py
 ```
 
+### 5. Android 手机端部署（Termux 后端 + Android APK / PWA）
+
+不想开电脑或服务器，可以直接在 **Android 手机本地 Termux** 运行完整 Drawing Studio 控制端（AI 推理仍在 Google Colab GPU 执行，手机仅占用极少内存）：
+
+- **Termux 一键安装与启动（推荐直接解压 Release 中的 `drawing-studio-1.0.45-android-termux.zip`）**：
+  ```bash
+  bash ops/install-termux.sh
+  bash ops/start-termux.sh
+  ```
+  支持 `--lan` 局域网共享、`termux-wake-lock` 后台唤醒锁，以及 `--install-widget` 添加 Termux:Widget 桌面一键启动图标。完整排障指南见 [ops/README-TERMUX.md](./ops/README-TERMUX.md)。
+- **配套 Android APK（`drawing-studio-1.0.45-android.apk`）与 PWA**：
+  - 安装 APK 后默认连接本机 Termux（`http://127.0.0.1:8790`），也支持在登录页或设置页随时切换远程 VPS / Docker / 局域网服务器地址，内置连通性探测、多图相册上传、`accounts.google.com` 系统浏览器 OAuth 跳转与原生 `Downloads/DrawingStudio/` 分片下载保存（工程源码位于 [android/](./android/README.md)）。
+  - 浏览器访问同样内置 Web App 清单（`manifest.webmanifest`）与桌面图标，支持 Chrome / Safari 一键 **添加到主屏幕** 作为 PWA 运行。
+
 ---
 
 ## 预置工作流与公开模型来源
@@ -207,7 +222,7 @@ python3 ops/import_workflows.py
 | `vae/` | `flux2-vae.safetensors` / `qwen_image_vae.safetensors` / `minimax_h3_audio_vae_fp32.safetensors` / `minimax_h3_video_vae_fp16.safetensors` / `minimax_h3_video_vae_dully_seamless_v1_int8convrot.safetensors` | HuggingFace |
 | `loras/` | `minimax_h3_fl2v_turbo_8step_v1.2_768p_comfyui_bf16.safetensors` / `minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors` | `lightx2v/Minimax-h3-Turbo` |
 | `loras/` | `MysticXXX_MMH3-V5-ref2va.safetensors`、Civitai MOSS/Anima/Illustrious 系列 LoRA | Civitai（见各工作流 `import_notes`） |
-| `seedvr2/` | `seedvr2_ema_3b_fp8_e4m3fn.safetensors` / `ema_vae_fp16.safetensors` | SeedVR2 官方权重 |
+| `seedvr2/` | `seedvr2_ema_7b_sharp_fp16.safetensors` / `seedvr2_ema_7b_sharp_fp8_e4m3fn_mixed_block35_fp16.safetensors`<br>`seedvr2_ema_3b_fp16.safetensors` / `seedvr2_ema_3b_fp8_e4m3fn.safetensors` / `ema_vae_fp16.safetensors` | `numz/SeedVR2_comfyUI` / `AInVFX/SeedVR2_comfyUI` |
 | `latent_upscale_models/` | `minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors` | HuggingFace |
 | `vfi_models/` | `rife49.pth` | `Fannovel16/ComfyUI-Frame-Interpolation` |
 

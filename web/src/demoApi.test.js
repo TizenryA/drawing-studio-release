@@ -112,3 +112,76 @@ test('demoApi simulates OAuth status, manual PKCE start/exchange, import, test, 
   assert.ok(probed.message.includes('Colab'));
   resetDemoState('/');
 });
+
+
+test('demoApi manages dynamic Colab multi-account slots and runtime capacity retry policy', async () => {
+  await demoApi('/api/runtime/stop', { method: 'POST' });
+
+  const created = await demoApi('/api/oauth/colab/accounts', {
+    method: 'POST',
+    body: JSON.stringify({ account_id: 'work2', label: '备用工作号' }),
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.account.id, 'work2');
+
+  await demoApi('/api/oauth/colab/import', {
+    method: 'POST',
+    body: JSON.stringify({
+      account_id: 'work2',
+      credential_json: {
+        client_id: 'cid-work2-demo',
+        refresh_token: '1//ref-work2',
+        account_email: 'work2-custom@example.com',
+      },
+    }),
+  });
+  const stAfterImport = await demoApi('/api/oauth/status');
+  assert.equal(stAfterImport.colab.account_email, 'colab-demo@example.com');
+  const work2Slot = stAfterImport.colab_accounts.find(a => a.id === 'work2');
+  assert.equal(work2Slot.configured, true);
+  assert.equal(work2Slot.account_email, 'work2-custom@example.com');
+
+  await demoApi('/api/oauth/colab/active', {
+    method: 'POST',
+    body: JSON.stringify({ account_id: 'work2' }),
+  });
+  const st = await demoApi('/api/oauth/status');
+  assert.equal(st.active_colab_account, 'work2');
+  assert.equal(st.colab.account_email, 'work2-custom@example.com');
+
+  await demoApi('/api/runtime/start', {
+    method: 'POST',
+    body: JSON.stringify({
+      gpu: 'A100',
+      mode: 'temporary',
+      account_id: 'work2',
+      gpu_strategy: 'fallback',
+      fallback_gpus: ['A100', 'G4'],
+      min_vram_gb: 40,
+      auto_retry: true,
+      max_retries: 10,
+      retry_interval: 20,
+    }),
+  });
+  const rt = await demoApi('/api/runtime');
+  assert.equal(rt.state, 'ready');
+  assert.equal(rt.colab_account, 'work2');
+  assert.equal(rt.gpu_strategy, 'fallback');
+  assert.deepEqual(rt.candidate_gpus, ['A100', 'G4']);
+  assert.equal(rt.min_vram_gb, 40);
+  assert.equal(rt.retry_max, 10);
+  assert.equal(rt.retry_interval, 20);
+
+  await assert.rejects(
+    demoApi('/api/oauth/colab/active', {
+      method: 'POST',
+      body: JSON.stringify({ account_id: 'default' }),
+    }),
+    /不可切换/
+  );
+
+  await demoApi('/api/runtime/stop', { method: 'POST' });
+  const deleted = await demoApi('/api/oauth/colab/accounts/work2', { method: 'DELETE' });
+  assert.equal(deleted.ok, true);
+  assert.equal(deleted.active_colab_account, 'default');
+});

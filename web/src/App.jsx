@@ -581,6 +581,11 @@ export default function App() {
               <LogIn size={17} />
               {logging ? '正在登录…' : '进入工作台'}
             </Button>
+            {typeof window !== 'undefined' && window.DrawingStudioAndroid?.openServerSettings && (
+              <Button type="button" onClick={() => window.DrawingStudioAndroid.openServerSettings()}>
+                切换服务器地址
+              </Button>
+            )}
           </form>
         </div>
       )}

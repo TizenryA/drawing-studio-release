@@ -319,17 +319,32 @@ export async function demoApi(rawPath, options = {}) {
       const nextGpu = body.gpu || state.runtime.gpu || 'G4';
       const gpuMeta = state.gpus.gpus.find(g => g.id === nextGpu);
       const memGb = gpuMeta?.memory || 96;
+      const candidateGpus = Array.isArray(body.fallback_gpus) && body.fallback_gpus.length
+        ? body.fallback_gpus
+        : [nextGpu];
+      const nextAccount = body.account_id || state.settings.active_colab_account || 'default';
+      state.settings = { ...state.settings, active_colab_account: nextAccount };
       state.runtime = {
         ...state.runtime,
         state: 'ready',
         gpu: nextGpu,
         actual_gpu: gpuMeta?.name || `NVIDIA ${nextGpu}`,
         mode: body.mode || state.runtime.mode || 'temporary',
+        colab_account: nextAccount,
+        active_colab_account: nextAccount,
+        gpu_strategy: body.gpu_strategy || 'single',
+        candidate_gpus: candidateGpus,
+        min_vram_gb: Number(body.min_vram_gb) || 0,
+        retry_attempt: 0,
+        retry_max: body.auto_retry ? Number(body.max_retries || 20) : 0,
+        retry_interval: Number(body.retry_interval || 30),
+        next_retry_at: null,
+        current_target_gpu: nextGpu,
         memory_used: Math.round(memGb * 0.28 * 1073741824),
         memory_total: memGb * 1073741824,
         uptime: action === 'start' ? 12 : state.runtime.uptime || 120,
         error: '',
-        logs: [...state.runtime.logs, { time: nowSec, message: `[Demo] Runtime ${action} -> ${gpuMeta?.name || nextGpu} ready` }],
+        logs: [...state.runtime.logs, { time: nowSec, message: `[Demo] Runtime ${action} (${body.gpu_strategy || 'single'}) -> ${gpuMeta?.name || nextGpu} ready` }],
       };
     }
     return clone(state.runtime);
@@ -574,23 +589,128 @@ export async function demoApi(rawPath, options = {}) {
     return { path: thumb, filename: name, url: thumb };
   }
 
+  const syncDemoColabState = () => {
+    const activeId = state.settings.active_colab_account || 'default';
+    if (!Array.isArray(state.oauth.colab_accounts) || !state.oauth.colab_accounts.length) {
+      state.oauth.colab_accounts = [{ ...clone(state.oauth.colab), id: 'default', label: '主账号 (default)', active: true }];
+    }
+    state.oauth.colab_accounts = state.oauth.colab_accounts.map(acc => ({
+      ...acc,
+      active: acc.id === activeId,
+    }));
+    const activeRec = state.oauth.colab_accounts.find(a => a.id === activeId) || state.oauth.colab_accounts[0];
+    state.oauth.active_colab_account = activeRec.id;
+    state.oauth.colab = clone(activeRec);
+    state.settings = {
+      ...state.settings,
+      active_colab_account: activeRec.id,
+      colab_configured: !!activeRec.configured,
+      colab_account_email: activeRec.account_email || '',
+      colab_accounts: state.oauth.colab_accounts.map(({ id, label, configured, account_email, active }) => ({
+        id,
+        label,
+        configured: !!configured,
+        account_email: account_email || '',
+        active: !!active,
+      })),
+    };
+  };
+
   if (path === '/api/oauth/status' && method === 'GET') {
+    syncDemoColabState();
     return clone(state.oauth);
+  }
+  if (path === '/api/oauth/colab/accounts' && method === 'GET') {
+    syncDemoColabState();
+    return { active_colab_account: state.oauth.active_colab_account, accounts: clone(state.oauth.colab_accounts) };
+  }
+  if (path === '/api/oauth/colab/accounts' && method === 'POST') {
+    syncDemoColabState();
+    let aid = String(body.account_id || '').trim().toLowerCase();
+    if (!aid) {
+      let idx = 2;
+      const used = new Set(state.oauth.colab_accounts.map(a => a.id));
+      while (used.has(`account${idx}`)) idx += 1;
+      aid = `account${idx}`;
+    } else if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(aid)) {
+      throw new Error('账号槽位 ID 仅支持小写字母、数字、- 和 _');
+    }
+    const existing = state.oauth.colab_accounts.find(a => a.id === aid);
+    const label = String(body.label || '').trim() || existing?.label || `账号 ${aid}`;
+    if (existing) {
+      existing.label = label;
+    } else {
+      state.oauth.colab_accounts.push({
+        id: aid,
+        label,
+        active: false,
+        configured: false,
+        has_client_id: false,
+        has_refresh_token: false,
+        token_valid: false,
+        account_email: '',
+        client_id_masked: '',
+        client_id_preview: '',
+        client_secret_configured: false,
+        default_manual_redirect_uri: state.oauth.colab?.default_manual_redirect_uri || 'http://127.0.0.1:8790/api/oauth/colab/callback',
+        scopes: [...(state.oauth.colab?.scopes || [])],
+        callback_url: state.oauth.colab?.callback_url || '',
+        updated_at: Math.floor(Date.now() / 1000),
+      });
+    }
+    syncDemoColabState();
+    const acc = state.oauth.colab_accounts.find(a => a.id === aid);
+    return { ok: true, created: !existing, account: clone(acc), colab_accounts: clone(state.oauth.colab_accounts) };
+  }
+  if (path === '/api/oauth/colab/active' && method === 'POST') {
+    syncDemoColabState();
+    const activeStates = new Set(['waiting_for_capacity', 'allocating', 'bootstrapping', 'syncing', 'starting', 'starting_comfy', 'ready', 'unknown', 'disconnected']);
+    if (activeStates.has(state.runtime?.state)) {
+      throw new Error('机器运行中不可切换 Colab 账号，请先关机');
+    }
+    const aid = String(body.account_id || 'default').trim();
+    if (!state.oauth.colab_accounts.some(a => a.id === aid)) {
+      throw new Error(`未找到 Colab 账号槽位：${aid}`);
+    }
+    state.settings.active_colab_account = aid;
+    syncDemoColabState();
+    return { ok: true, active_colab_account: aid };
+  }
+  if (path.startsWith('/api/oauth/colab/accounts/') && method === 'DELETE') {
+    syncDemoColabState();
+    const aid = decodeURIComponent(path.slice('/api/oauth/colab/accounts/'.length));
+    if (aid === 'default') throw new Error('主账号 (default) 不可删除');
+    state.oauth.colab_accounts = state.oauth.colab_accounts.filter(a => a.id !== aid);
+    if (state.settings.active_colab_account === aid) {
+      state.settings.active_colab_account = 'default';
+    }
+    syncDemoColabState();
+    return { ok: true, deleted_account_id: aid, active_colab_account: state.settings.active_colab_account, colab_accounts: clone(state.oauth.colab_accounts) };
   }
   if (path.startsWith('/api/oauth/')) {
     const parts = path.split('/').filter(Boolean);
     const purpose = decodeURIComponent(parts[2] || '');
     if (!['colab', 'drive'].includes(purpose)) throw new Error(`不支持的授权目标：${purpose}`);
     const action = parts[3] || '';
-    const record = state.oauth[purpose];
+    if (purpose === 'colab') syncDemoColabState();
+    const aid = purpose === 'colab'
+      ? (search.get('account_id') || body.account_id || state.oauth.active_colab_account || 'default')
+      : '';
+    const record = purpose === 'colab'
+      ? (state.oauth.colab_accounts.find(a => a.id === aid) || state.oauth.colab_accounts[0])
+      : state.oauth[purpose];
 
     if (method === 'DELETE' && !action) {
       record.configured = false;
       record.has_refresh_token = false;
       record.token_valid = false;
       record.account_email = '';
-      state.settings[`${purpose}_configured`] = false;
-      state.settings[`${purpose}_account_email`] = '';
+      if (purpose === 'colab') {
+        syncDemoColabState();
+      } else {
+        state.settings[`${purpose}_configured`] = false;
+        state.settings[`${purpose}_account_email`] = '';
+      }
       return { ok: true, purpose, status: clone(record) };
     }
 
@@ -600,7 +720,7 @@ export async function demoApi(rawPath, options = {}) {
       const flowId = `demo-flow-${++state.seq}`;
       const flowState = `demo-state-${state.seq}`;
       const redirectUri = body.redirect_uri || record.default_manual_redirect_uri;
-      state.oauthFlows[flowId] = { purpose, flowMode: body.flow_mode || 'manual', clientId: cid, redirectUri, state: flowState };
+      state.oauthFlows[flowId] = { purpose, accountId: aid, flowMode: body.flow_mode || 'manual', clientId: cid, redirectUri, state: flowState };
       const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(cid)}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent(record.scopes.join(' '))}&code_challenge_method=S256&state=${encodeURIComponent(flowState)}`;
       return {
         flow_id: flowId,
@@ -619,14 +739,23 @@ export async function demoApi(rawPath, options = {}) {
       if (!flow || flow.purpose !== purpose) throw new Error('Demo 授权会话不存在或已过期');
       if (!String(body.code_or_url || '').trim()) throw new Error('请粘贴授权码或回调 URL');
       delete state.oauthFlows[body.flow_id];
-      record.configured = true;
-      record.has_client_id = true;
-      record.has_refresh_token = true;
-      record.token_valid = true;
-      record.account_email = purpose === 'colab' ? 'colab-demo@example.com' : 'drive-demo@example.com';
-      state.settings[`${purpose}_configured`] = true;
-      state.settings[`${purpose}_account_email`] = record.account_email;
-      return { ok: true, purpose, account_email: record.account_email, status: clone(record) };
+      const targetRecord = purpose === 'colab'
+        ? (state.oauth.colab_accounts.find(a => a.id === (flow.accountId || aid)) || record)
+        : record;
+      targetRecord.configured = true;
+      targetRecord.has_client_id = true;
+      targetRecord.has_refresh_token = true;
+      targetRecord.token_valid = true;
+      targetRecord.account_email = purpose === 'colab'
+        ? (targetRecord.id && targetRecord.id !== 'default' ? `colab-${targetRecord.id}@example.com` : 'colab-demo@example.com')
+        : 'drive-demo@example.com';
+      if (purpose === 'colab') {
+        syncDemoColabState();
+      } else {
+        state.settings[`${purpose}_configured`] = true;
+        state.settings[`${purpose}_account_email`] = targetRecord.account_email;
+      }
+      return { ok: true, purpose, account_email: targetRecord.account_email, status: clone(targetRecord) };
     }
 
     if (action === 'import' && method === 'POST') {
@@ -636,10 +765,16 @@ export async function demoApi(rawPath, options = {}) {
       record.has_client_id = true;
       record.has_refresh_token = true;
       record.token_valid = true;
-      record.account_email = cred.account_email || (purpose === 'colab' ? 'colab-imported@example.com' : 'drive-imported@example.com');
+      record.account_email = cred.account_email || (purpose === 'colab'
+        ? (record.id && record.id !== 'default' ? `colab-${record.id}@example.com` : 'colab-imported@example.com')
+        : 'drive-imported@example.com');
       record.client_id_preview = `${String(cred.client_id).slice(0, 8)}...`;
-      state.settings[`${purpose}_configured`] = true;
-      state.settings[`${purpose}_account_email`] = record.account_email;
+      if (purpose === 'colab') {
+        syncDemoColabState();
+      } else {
+        state.settings[`${purpose}_configured`] = true;
+        state.settings[`${purpose}_account_email`] = record.account_email;
+      }
       return { ok: true, purpose, verified: body.verify !== false, account_email: record.account_email, status: clone(record) };
     }
 

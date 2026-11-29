@@ -99,8 +99,10 @@ export function Modal({ title, onClose, children, wide = false, className = '' }
 
   useEffect(() => {
     const previous = document.activeElement;
-    const old = document.body.style.overflow;
+    const oldBody = document.body.style.overflow;
+    const oldHtml = document.documentElement.style.overflow;
     document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
     if (ref.current && !ref.current.contains(document.activeElement)) {
       ref.current.focus({ preventScroll: true });
     }
@@ -122,7 +124,8 @@ export function Modal({ title, onClose, children, wide = false, className = '' }
     };
     document.addEventListener('keydown', key);
     return () => {
-      document.body.style.overflow = old;
+      document.body.style.overflow = oldBody;
+      document.documentElement.style.overflow = oldHtml;
       document.removeEventListener('keydown', key);
       if (previous && previous.isConnected && !['INPUT', 'TEXTAREA'].includes(previous.tagName)) {
         previous.focus?.({ preventScroll: true });
@@ -219,6 +222,7 @@ export function NumberField({ label, value, onChange, ...props }) {
 export const stateNames = {
   off: '未启动',
   allocating: '分配 GPU 中',
+  waiting_for_capacity: '排队抢卡中',
   allocation_unknown: '确认分配中',
   bootstrapping: '准备环境中',
   starting: '启动 ComfyUI 中',
@@ -249,7 +253,7 @@ export const stateNames = {
 export function stateTone(state) {
   if (['ready', 'completed', 'cached'].includes(state)) return 'ok';
   if (['running', 'generating', 'archiving', 'downloading', 'verifying', 'bootstrapping', 'starting', 'starting_comfy', 'syncing'].includes(state)) return 'info';
-  if (['queued', 'queued_sync', 'preparing', 'submitting', 'allocating', 'allocation_unknown', 'stopping'].includes(state)) return 'warn';
+  if (['queued', 'queued_sync', 'preparing', 'submitting', 'allocating', 'waiting_for_capacity', 'allocation_unknown', 'stopping'].includes(state)) return 'warn';
   if (['failed', 'error', 'disconnected', 'interrupted'].includes(state)) return 'danger';
   return 'muted';
 }

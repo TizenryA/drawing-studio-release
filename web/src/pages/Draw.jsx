@@ -6,6 +6,13 @@ import {
 import { api, list, post, upload, enc } from '../api';
 import { Button, IconButton, Field, NumberField, Section, Fold, ErrorBox, Cover, Status, TaskStatus, taskStage, stateNames } from '../ui';
 import { LoraPicker, WorkflowPicker, ModelPicker, UpscaleModal, baseUpscale, PromptParserModal } from '../components/Pickers';
+import SeedVR2Panel from '../components/SeedVR2Panel';
+import {
+  defaultSeedVR2Config,
+  buildSeedVR2SubmitFields,
+  summarizeSeedVR2Config,
+  shortSeedVR2ModelName,
+} from '../seedvr2Config';
 import MossLayoutModal from '../components/MossLayoutModal';
 import { MaskEditorModal } from '../components/MaskEditor';
 import KeyframeGrid from '../components/KeyframeGrid';
@@ -101,6 +108,8 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
   const videoMode = h3Mode(selectedWorkflow);
   const isH3Video = !!videoMode;
   const isVideoRefine = p.mode === 'video_seedvr2' || (p.workflow || p.workflow_id) === 'video-seedvr2';
+  const isImageSeedvr2 = !isVideoRefine && (p.mode === 'seedvr2' || (p.workflow || p.workflow_id) === 'seedvr2');
+  const isAnySeedvr2 = isVideoRefine || isImageSeedvr2;
   const isAnyVideo = isH3Video || isVideoRefine;
   const scene = isH3Video ? 'video' : (['video_seedvr2', 'seedvr2', 'supir'].includes(p.mode) || ['video-seedvr2', 'seedvr2', 'supir'].includes(p.workflow || p.workflow_id)) ? 'refine' : 'image';
 
@@ -170,6 +179,11 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
         }
         if (!w.mapping?.cfg && (wp.cfg > 3.5 || !wp.cfg)) wp.cfg = 3.0;
       }
+      if (w.id === 'video-seedvr2' || w.mode === 'video_seedvr2') {
+        Object.assign(wp, buildSeedVR2SubmitFields(defaultSeedVR2Config('video', runtime), 'video'));
+      } else if (w.id === 'seedvr2' || w.mode === 'seedvr2') {
+        Object.assign(wp, buildSeedVR2SubmitFields(defaultSeedVR2Config('image', runtime), 'image'));
+      }
       setParams(wp);
       setError('');
       setNotice(`已切换至：${w.name}`);
@@ -227,18 +241,14 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
       else setNotice('尚未检测到视频工作流，请先导入 H3 工作流');
     } else if (nextScene === 'refine') {
       workflowEpoch.current++;
+      const seedvr2Init = buildSeedVR2SubmitFields(defaultSeedVR2Config('video', runtime), 'video');
       setParams(o => ({
         ...defaultParams,
         ...o,
         mode: 'video_seedvr2',
         workflow: 'video-seedvr2',
         workflow_id: 'video-seedvr2',
-        resolution: o.resolution || 1080,
-        frame_batch_size: o.frame_batch_size || 5,
-        temporal_overlap: o.temporal_overlap ?? 2,
-        color_correction: o.color_correction || 'lab',
-        blocks_to_swap: o.blocks_to_swap ?? (/G4|RTX\s*PRO\s*6000|A100|H100|H200/i.test(runtime?.actual_gpu || runtime?.gpu || '') ? 0 : 16),
-        video_crf: o.video_crf ?? 15,
+        ...(o.seedvr2 && o.mode === 'video_seedvr2' ? {} : seedvr2Init),
       }));
     }
   };
@@ -461,10 +471,12 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
   const generateLabel = busy
     ? '正在提交…'
     : isVideoRefine
-      ? `开始视频精修（→ ${p.resolution || 1080}p · CRF ${p.video_crf ?? 15} · 1 段）`
-      : isH3Video
-        ? `生成 1 段视频（${(timing?.actual_duration_seconds ?? 5).toFixed(1)}s · ${p.width}×${p.height}）`
-        : `生成（${p.n || 1} 张）`;
+      ? `开始视频精修（→ ${p.resolution || 1080}p · ${shortSeedVR2ModelName(p.dit_model)} · CRF ${p.video_crf ?? 15}）`
+      : isImageSeedvr2
+        ? `开始单图精修（→ ${p.resolution || 2560}px · ${shortSeedVR2ModelName(p.dit_model)}）`
+        : isH3Video
+          ? `生成 1 段视频（${(timing?.actual_duration_seconds ?? 5).toFixed(1)}s · ${p.width}×${p.height}）`
+          : `生成（${p.n || 1} 张）`;
 
   return (
     <>
@@ -574,7 +586,8 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
                   className={isVideoRefine ? 'selected' : ''}
                   onClick={() => {
                     workflowEpoch.current++;
-                    setParams(o => ({ ...defaultParams, ...o, mode: 'video_seedvr2', workflow: 'video-seedvr2', workflow_id: 'video-seedvr2' }));
+                    const sv2 = buildSeedVR2SubmitFields(defaultSeedVR2Config('video', runtime), 'video');
+                    setParams(o => ({ ...defaultParams, ...o, ...sv2, mode: 'video_seedvr2', workflow: 'video-seedvr2', workflow_id: 'video-seedvr2' }));
                   }}
                 >
                   SeedVR2 视频精修
@@ -584,10 +597,11 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
                   className={!isVideoRefine ? 'selected' : ''}
                   onClick={() => {
                     workflowEpoch.current++;
-                    setParams(o => ({ ...defaultParams, ...o, mode: 'seedvr2', workflow: '', workflow_id: '' }));
+                    const sv2 = buildSeedVR2SubmitFields(defaultSeedVR2Config('image', runtime), 'image');
+                    setParams(o => ({ ...defaultParams, ...o, ...sv2, mode: 'seedvr2', workflow: 'seedvr2', workflow_id: 'seedvr2' }));
                   }}
                 >
-                  图像精修 (SeedVR2 / 超分)
+                  SeedVR2 单图精修
                 </button>
               </div>
             )}
@@ -656,8 +670,8 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
             )}
           </section>
 
-          {/* Model & LoRA Section (hidden in video_seedvr2 since it uses fixed SeedVR2 DiT+VAE) */}
-          {!isVideoRefine && (
+          {/* Model & LoRA Section (hidden in SeedVR2 refine since it uses SeedVR2 DiT+VAE) */}
+          {!isAnySeedvr2 && (
             <Fold
               title={
                 <span className="model-summary">
@@ -780,11 +794,11 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
 
           {/* Image Input / Mask for img2img / inpaint / image refine */}
           {!isAnyVideo && ['img2img', 'inpaint', 'hires', 'upscale', 'seedvr2', 'supir'].includes(p.mode) && (
-            <Section title="参考图片与重绘">
+            <Section title={isImageSeedvr2 ? '选择待精修图片' : '参考图片与重绘'}>
               <div className="stack">
                 <label className="upload-field">
                   <Upload size={17} />
-                  <span>{uploading === 'input_image' ? '正在上传…' : p.input_image ? '更换参考图片' : '上传参考图片'}</span>
+                  <span>{uploading === 'input_image' ? '正在上传…' : p.input_image ? (isImageSeedvr2 ? '更换待精修图片' : '更换参考图片') : (isImageSeedvr2 ? '上传待精修图片' : '上传参考图片')}</span>
                   <input type="file" accept="image/*" disabled={!!uploading} onChange={e => fileChange('input_image', e.target.files[0])} />
                 </label>
                 {p.input_image && <p className="file-path">已选择：{p.input_image}</p>}
@@ -804,7 +818,9 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
                     {p.mask && <p className="file-path">蒙版：{p.mask}</p>}
                   </>
                 )}
-                <NumberField label="降噪强度 Denoise" min={0} max={1} step={0.05} value={p.denoise} onChange={v => set('denoise', v)} />
+                {!isImageSeedvr2 && (
+                  <NumberField label="降噪强度 Denoise" min={0} max={1} step={0.05} value={p.denoise} onChange={v => set('denoise', v)} />
+                )}
               </div>
             </Section>
           )}
@@ -890,8 +906,8 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
             />
           )}
 
-          {/* Prompt Editor (not shown for video_seedvr2 refine) */}
-          {!isVideoRefine && (
+          {/* Prompt Editor (not shown for SeedVR2 refine) */}
+          {!isAnySeedvr2 && (
             <Section
               title={isH3Video ? '视频运镜与音效提示词' : '提示词'}
               action={
@@ -1033,43 +1049,28 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
           {isVideoRefine ? (
             <Section title="SeedVR2 视频精修参数">
               <div className="stack" style={{ gap: '12px' }}>
-                <Field label="目标短边分辨率">
-                  <select aria-label="精修短边分辨率" value={p.resolution ?? 1080} onChange={e => set('resolution', Number(e.target.value))}>
-                    {seedvr2ResolutionOptions.map(([v, n]) => <option key={v} value={v}>{n}</option>)}
-                  </select>
-                </Field>
-                <Field label="显存模式（BlockSwap）">
-                  <select aria-label="显存模式" value={p.blocks_to_swap ?? 0} onChange={e => setParams(o => ({ ...o, blocks_to_swap: Number(e.target.value), swap_io_components: Number(e.target.value) > 0 }))}>
-                    <option value={0}>0 · 全速模式（G4 / A100 / H100 推荐）</option>
-                    <option value={16}>16 · 均衡省显存（L4 24G 推荐）</option>
-                    <option value={32}>32 · 极限省显存</option>
-                  </select>
-                </Field>
-                <div className="grid-two">
-                  <Field label="时序批大小">
-                    <select aria-label="时序批大小" value={p.frame_batch_size ?? 5} onChange={e => set('frame_batch_size', Number(e.target.value))}>
-                      {seedvr2BatchOptions.map(([v, n]) => <option key={v} value={v}>{n}</option>)}
-                    </select>
-                  </Field>
-                  <Field label="批次重叠帧">
-                    <select aria-label="批次重叠帧" value={p.temporal_overlap ?? 2} onChange={e => set('temporal_overlap', Number(e.target.value))}>
-                      {[0, 1, 2, 4].map(v => <option key={v} value={v}>{v === 0 ? '0 帧（关闭）' : `${v} 帧${v === 2 ? '（推荐）' : ''}`}</option>)}
-                    </select>
-                  </Field>
-                </div>
-                <div className="grid-two">
-                  <Field label="色彩校正">
-                    <select aria-label="色彩校正" value={p.color_correction ?? 'lab'} onChange={e => set('color_correction', e.target.value)}>
-                      {seedvr2ColorOptions.map(([v, n]) => <option key={v} value={v}>{n}</option>)}
-                    </select>
-                  </Field>
-                  <Field label="导出画质">
-                    <select aria-label="导出画质" value={p.video_crf ?? 15} onChange={e => set('video_crf', Number(e.target.value))}>
-                      {videoCrfOptions.map(([v, n]) => <option key={v} value={v}>{n}</option>)}
-                    </select>
-                  </Field>
-                </div>
+                <SeedVR2Panel
+                  mode="video"
+                  value={p.seedvr2 || p}
+                  onChange={nextCfg => setParams(o => ({ ...o, ...buildSeedVR2SubmitFields(nextCfg, 'video') }))}
+                  models={models}
+                  runtime={runtime}
+                  showCrf
+                />
                 <p className="muted small">提交前会自动释放 GPU 上残留模型显存，并保留原视频帧率与音轨。</p>
+              </div>
+            </Section>
+          ) : isImageSeedvr2 ? (
+            <Section title="SeedVR2 单图 AI 精修参数">
+              <div className="stack" style={{ gap: '12px' }}>
+                <SeedVR2Panel
+                  mode="image"
+                  value={p.seedvr2 || p}
+                  onChange={nextCfg => setParams(o => ({ ...o, ...buildSeedVR2SubmitFields(nextCfg, 'image') }))}
+                  models={models}
+                  runtime={runtime}
+                />
+                <p className="muted small">选择上方一键预设即可开箱精修，或展开「详细调节选项」逐项微调参数（点击 ? 可查看详细说明）。</p>
               </div>
             </Section>
           ) : (
@@ -1269,7 +1270,7 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
             </Section>
           )}
 
-          {!isVideoRefine && (!isH3Video || errors.workflows) && (
+          {!isAnySeedvr2 && (!isH3Video || errors.workflows) && (
             <Fold title="高级参数与扩展">
               {!isH3Video && (
                 <>
@@ -1295,15 +1296,17 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
             </Fold>
           )}
 
-          {!isAnyVideo && (
+          {!isAnyVideo && !isImageSeedvr2 && (
             <Fold title="超分 / 高清修复">
               <Button onClick={() => setUpscaleOpen(true)}>
                 <Maximize2 size={16} />
-                配置放大选项
+                配置放大 / SeedVR2 精修选项
               </Button>
               <p className="muted small">
                 {p.upscale?.enabled
-                  ? `${({ fast: '快速放大', hires: '高清重绘', ai: 'AI 精修' })[p.upscale.mode] || p.upscale.mode} · ${p.upscale.scale}×`
+                  ? p.upscale.mode === 'ai' && (p.upscale.workflow || 'seedvr2') === 'seedvr2'
+                    ? `AI 精修 (SeedVR2) · ${summarizeSeedVR2Config(p.upscale.seedvr2 || p.upscale, 'image')}`
+                    : `${({ fast: '快速放大', hires: '高清重绘', ai: 'AI 精修' })[p.upscale.mode] || p.upscale.mode} · ${p.upscale.scale}×`
                   : '关闭 · 保留原始尺寸'}
               </p>
             </Fold>
@@ -1442,7 +1445,7 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
         />
       )}
       {upscaleOpen && (
-        <UpscaleModal value={p.upscale} models={models} workflows={workflows} onClose={closeUpscale} onApply={v => set('upscale', v)} />
+        <UpscaleModal value={p.upscale} models={models} workflows={workflows} runtime={runtime} onClose={closeUpscale} onApply={v => set('upscale', v)} />
       )}
       {parserOpen && (
         <PromptParserModal

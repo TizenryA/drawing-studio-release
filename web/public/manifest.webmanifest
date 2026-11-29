@@ -1,0 +1,25 @@
+{
+  "name": "Drawing Studio · 绘图工作台",
+  "short_name": "Drawing Studio",
+  "description": "使用 Google Colab GPU 运行 ComfyUI，作品自动归档至 Google Drive 的云端绘图与视频工作台。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#fafafa",
+  "theme_color": "#111827",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

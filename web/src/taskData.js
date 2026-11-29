@@ -1,5 +1,6 @@
 import { defaultParams } from './defaultParams.js';
 import { h3Mode, H3_VIDEO_NODES } from './h3Video.js';
+import { shortSeedVR2ModelName } from './seedvr2Config.js';
 
 export const validTasks = tasks =>
   tasks
@@ -304,12 +305,22 @@ export function taskSpecLine(task) {
   const first = task?.results?.[0];
   const parts = [];
   if (badge.kind === 'video_refine') {
+    if (p.dit_model) parts.push(shortSeedVR2ModelName(p.dit_model));
     if (first?.width && first?.height) parts.push(`${first.width}×${first.height}`);
     else if (p.resolution) parts.push(`→ ${p.resolution}p`);
     if (first?.duration) parts.push(`${Number(first.duration).toFixed(1)}s`);
     if (p.video_crf != null) parts.push(`CRF ${p.video_crf}`);
     if (p.color_correction) parts.push(p.color_correction.toUpperCase());
     parts.push(`${count} ${badge.unit}视频`);
+    return parts.join(' · ');
+  }
+  if (badge.kind === 'image_refine' && (p.mode === 'seedvr2' || (p.workflow_id || p.workflow) === 'seedvr2')) {
+    if (p.dit_model) parts.push(shortSeedVR2ModelName(p.dit_model));
+    if (first?.width && first?.height) parts.push(`${first.width}×${first.height}`);
+    else if (p.resolution) parts.push(`→ ${p.resolution}px`);
+    if (p.color_correction) parts.push(p.color_correction.toUpperCase());
+    if (Number(p.input_noise_scale) > 0) parts.push(`噪声 ${p.input_noise_scale}`);
+    parts.push(`${count} ${badge.unit}`);
     return parts.join(' · ');
   }
   if (badge.kind === 'video') {
