@@ -11,8 +11,9 @@ if [ ! -f "$ROOT_DIR/web/dist/index.html" ]; then
   exit 1
 fi
 
-rm -rf "$PY_DIR/backend" "$PY_DIR/colab" "$ASSETS_DIR"
+rm -rf "$ASSETS_DIR"
 mkdir -p "$PY_DIR/backend" "$PY_DIR/colab" "$ASSETS_DIR/web/dist" "$ASSETS_DIR/workflows"
+rm -f "$PY_DIR/backend"/*.py "$PY_DIR/colab"/*.py
 
 # Copy backend modules (exclude unit tests and pycache)
 for f in "$ROOT_DIR"/backend/*.py; do
@@ -23,9 +24,11 @@ for f in "$ROOT_DIR"/backend/*.py; do
   cp "$f" "$PY_DIR/backend/$base"
 done
 
-# Copy Colab bootstrap script needed by backend/runtime.py
-cp "$ROOT_DIR/colab/bootstrap.py" "$PY_DIR/colab/bootstrap.py"
-[ -f "$ROOT_DIR/colab/__init__.py" ] && cp "$ROOT_DIR/colab/__init__.py" "$PY_DIR/colab/__init__.py" || : > "$PY_DIR/colab/__init__.py"
+# Copy Colab bootstrap scripts needed by backend/runtime.py and backend/llm_runtime.py
+for cf in "$ROOT_DIR"/colab/*.py; do
+  [ -f "$cf" ] && cp "$cf" "$PY_DIR/colab/$(basename "$cf")"
+done
+[ -f "$ROOT_DIR/colab/__init__.py" ] || : > "$PY_DIR/colab/__init__.py"
 
 # Copy built frontend dist + public workflows into APK assets
 cp -r "$ROOT_DIR/web/dist/." "$ASSETS_DIR/web/dist/"

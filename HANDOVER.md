@@ -1,12 +1,19 @@
-# Drawing Studio (`v1.0.46`) 源码与架构交接文档
+# Drawing Studio (`v1.0.47`) 源码与架构交接文档
 
-本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.0.46` 干净公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
+本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.0.47` 公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
 
 ---
 
 ## 1. 版本基线与演进历史
 
-- **源码基线版本**：`1.0.46`（`backend/main.py` 中的 `FastAPI(..., version='1.0.46')`、`GET /api/health` 返回 `{"ok": true, "version": "1.0.46"}`、`web/package.json` 版本号 `1.0.46`、`android/app/build.gradle` `versionName "1.0.46"`）。
+- **源码基线版本**：`1.0.47`（`backend/main.py` 中的 `FastAPI(..., version='1.0.47')`、`GET /api/health` 返回 `{"ok": true, "version": "1.0.47"}`、`web/package.json` 版本号 `1.0.47`、`android/app/build.gradle` `versionName "1.0.47"`）。
+- **`1.0.46` → `1.0.47` 核心变更**：
+  - **LLM Studio 独立 Colab 大模型工作台**：新增 `backend/llm_runtime.py`（`LlmRuntime`）、`colab/llm_bootstrap.py`、前端 `web/src/pages/LlmStudio.jsx` 与 `web/src/llmState.js`，支持按独立 Colab 账号/卡型一键部署量化 `llama-server`，内置预设、Think 内容拆分展示、OpenAI 兼容接口（`/v1/models`、`/v1/chat/completions`、`/api/llm/v1/*`）与生图/大模型跨运行时端点隔离保护；
+  - **独立分账 CU 算力账本**：新增 `backend/cu_accounting.py`（`CuLedger`）及 `/api/cu/summary`、`/api/cu/reset-totals` 路由，拆分统计生图（`image`）与大模型（`llm`）会话耗电速率与累计消耗；
+  - **修复 Issue #2（弹窗卡片纵向压扁）**：为 `web/src/styles.css` 中 `.picker-card` 和 `.picker-item` 补上 `flex-shrink: 0`，避免长列表下工作流/底模卡片被压缩截断；
+  - **修复 Issue #3（高速并行模型同步、抗超时、状态一致性与进度可视）**：升级 `backend/comfy.py` `SYNC_WORKER` 为最多 6 路并发 HTTP `Range` (`206`) 分段断点续传（兼容旧 `.part` 迁移与 `200` 回退、420s 租约、`SyncPollTimeoutError` 控制通道连续 4 次瞬态超时重试）；在 `backend/main.py` 增加 `_reset_gpu_model_states()` 于关机/重置/超时自动关机/切换 `endpoint` 时清理残留 `ready` 状态；在 `backend/tasks.py` 与前端 `Draw.jsx`/`Tasks.jsx`/`ui.jsx`/`taskData.js` 保留失败/取消同步字节数并在绘制页展示实时同步进度条；
+  - **修复 Issue #4（未入库工作流准确报错与扫描自动建目录）**：在 `backend/workflows.py` 标记 `unindexed: True`，在 `Tasks._sync()`、[backend/main.py](./backend/main.py) 与 [backend/comfy.py](./backend/comfy.py) 提前拦截未入库模型（杜绝写入空白幽灵模型卡与误报 `Drive文件ID无效`），并在 `Drive.scan(init_if_missing=True)` 自动初始化 `DrawingStudio/models/` 目录、`POST /api/models/scan` 自动清理旧幽灵卡、`web/src/pages/Draw.jsx` 提示未入库模型；
+  - **修复 Issue #5（Windows 兼容、单测闭环与 GCP OAuth 配置指引）**：将 `backend/database.py` 的 `Database.connect()` 改为 `@contextmanager` 在 `finally:` 显式 `close()`（修复 Windows 下 25 处 `WinError 32`），在 `backend/test_oauth_flow.py` 放开 Windows NTFS 权限位差异，新增 [docs/OAUTH_SETUP.md](./docs/OAUTH_SETUP.md)、[OAuthPanel.jsx](./web/src/components/OAuthPanel.jsx) GCP 直跳链接及 [ops/start-windows.bat](./ops/start-windows.bat) / [ops/start-windows.ps1](./ops/start-windows.ps1)。
 - **`1.0.45` → `1.0.46` 核心变更**：
   - **一体化独立全栈 Android APK（Chaquopy 17.2.0 + 前台服务）**：在 `android/` 集成 Python 3.12 + 纯 Python `pydantic==1.10.27` + `fastapi==0.115.14` + `uvicorn==0.34.0` + `Pillow==11.0.0`、`StudioServerService`（Android 前台服务保活、初次启动自动解压 `web/dist/` 并向 `DATA/workflows/` 种子预置 30 个公开工作流）与 `android/app/src/main/python/android_server.py`（后台线程启动 + `MediaMetadataRetriever` 视频缩略图与抽帧原生桥接）。`backend/main.py` 与 `backend/runtime.py` 支持 `DRAWING_ROOT` / `DRAWING_WEB_DIST` 环境变量及 `.webmanifest` MIME 映射，`backend/gallery.py` 支持无 `ffmpeg` 环境预览钩子与兜底缩略图；`MainActivity.java` 默认内置全栈模式（含局域网开关、本机初始密码一键填入、模式切换与外置浏览器 OAuth）。
   - **Termux 纯 Python 极速安装与一键脚本**：`requirements-termux.txt` 固定纯 Python `pydantic==1.10.27` 彻底绕过 Rust/`pydantic-core` 编译；新增 `ops/termux-oneclick.sh`（支持 `curl ... | bash` 全自动部署）与仓库/压缩包根目录 `run-termux.sh` + 独立中文说明 `.txt`。

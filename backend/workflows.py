@@ -1198,7 +1198,10 @@ class WorkflowStore:
             item = matches[0] if matches else None
             if item is None and resolver:
                 item = resolver(ref, kind)
-            item = copy.deepcopy(item) if isinstance(item, dict) else {"id": ref, "filename": item or ref, "kind": kind}
+            if isinstance(item, dict):
+                item = copy.deepcopy(item)
+            else:
+                item = {"id": ref, "filename": item or ref, "kind": kind, "unindexed": True}
             name = item.get("comfy_name") or item.get("filename") or item.get("path") or item.get("name")
             name = _path(name)
             item["comfy_name"] = name

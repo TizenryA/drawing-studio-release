@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import html
+import inspect
 import io
 import json
 import logging
@@ -39,10 +40,49 @@ if not initial:
     db.save('settings', {'id': 'main', 'password_hash': password_hash(password), 'theme': 'system', 'mode': 'temporary', 'comfy_workers': 1, 'idle_minutes': 60, 'drive_root_name': 'DrawingStudio', 'prune_local_after_archive': True})
 auth = Auth(db)
 listeners = set()
-runtime = drive = comfy = workflows = tasks = gallery = oauth_flows = None
+runtime = llm_runtime = cu_ledger = drive = comfy = workflows = tasks = gallery = oauth_flows = None
 background = set()
 log = logging.getLogger(__name__)
 last_sync_activity = 0.0
+
+
+def _active_runtimes_snapshot():
+    rows = []
+    active_states = {
+        'allocating', 'waiting_for_capacity', 'bootstrapping',
+        'downloading_binary', 'downloading_model', 'starting_llm',
+        'syncing', 'starting', 'starting_comfy', 'ready',
+    }
+    for sc, rt in (('image', runtime), ('llm', llm_runtime)):
+        if rt is None:
+            continue
+        h = getattr(rt, 'handle', None) or {}
+        ep = h.get('endpoint')
+        if ep or h.get('state') in active_states:
+            aid = rt._effective_account_id() if hasattr(rt, '_effective_account_id') else (h.get('colab_account') or 'default')
+            rows.append({
+                'scope': sc,
+                'account_id': aid,
+                'gpu': h.get('actual_gpu') or h.get('gpu'),
+                'model': h.get('model_alias'),
+                'endpoint': ep,
+                'active': bool(ep),
+            })
+    return rows
+
+
+def _protected_for_image():
+    if llm_runtime is None:
+        return []
+    ep = (getattr(llm_runtime, 'handle', None) or {}).get('endpoint')
+    return [ep] if ep else []
+
+
+def _protected_for_llm():
+    if runtime is None:
+        return []
+    ep = (getattr(runtime, 'handle', None) or {}).get('endpoint')
+    return [ep] if ep else []
 
 
 def _touch_runtime_activity(at=None, *, sync=False):
@@ -67,7 +107,48 @@ def settings():
     return db.get('settings', 'main') or {}
 
 
+_GPU_MODEL_ACTIVE_STATUSES = {'ready', 'cached'}
+_GPU_MODEL_SYNC_STATUSES = {'downloading', 'queued_sync', 'verifying', 'cancelled', 'error'}
+
+
+def _reset_gpu_model_states(*, reason=None, new_endpoint=None, include_syncing=True):
+    """Reset ephemeral GPU model statuses back to Drive on shutdown/reset/new instance."""
+    if db is None:
+        return 0
+    targets = _GPU_MODEL_ACTIVE_STATUSES | (_GPU_MODEL_SYNC_STATUSES if include_syncing else set())
+    updated = []
+    for row in db.list('models'):
+        if row.get('status') in targets or row.get('gpu_path'):
+            saved = db.save('models', {
+                'id': row['id'],
+                'status': 'drive',
+                'stage': 'drive',
+                'gpu_path': None,
+                'downloaded_bytes': 0,
+                'download_progress': None,
+                'error': None,
+            })
+            updated.append(saved)
+    if new_endpoint is not None:
+        db.save('settings', {'id': 'main', 'last_gpu_endpoint': str(new_endpoint)})
+    if updated:
+        log.info('Reset %d GPU model statuses (%s)', len(updated), reason or 'runtime_change')
+        emit('models', updated)
+    return len(updated)
+
+
 def emit(event, payload=None):
+    if event == 'runtime' and isinstance(payload, dict) and db is not None:
+        st = payload.get('state') or payload.get('status')
+        ep = payload.get('endpoint') or ''
+        if st == 'off':
+            _reset_gpu_model_states(reason='runtime_off', new_endpoint='')
+        elif st == 'ready' and ep:
+            prev_ep = (db.get('settings', 'main') or {}).get('last_gpu_endpoint') or ''
+            if prev_ep and prev_ep != ep:
+                _reset_gpu_model_states(reason='endpoint_changed', new_endpoint=ep)
+            elif prev_ep != ep:
+                db.save('settings', {'id': 'main', 'last_gpu_endpoint': ep})
     message = {'event': event, 'data': payload}
     for queue in tuple(listeners):
         queue.put_nowait(message)
@@ -78,22 +159,44 @@ def spawn(coroutine):
     background.add(task)
     def finished(done):
         background.discard(done)
-        if not done.cancelled() and done.exception():
-            emit('error', {'message': str(done.exception())})
+        if not done.cancelled():
+            exc = done.exception()
+            if exc is not None:
+                log.error('Background task failed: %r', exc, exc_info=exc)
+                emit('error', {'message': str(exc)})
     task.add_done_callback(finished)
     return task
 
 
 @asynccontextmanager
 async def lifespan(app):
-    global runtime, drive, comfy, workflows, tasks, gallery, oauth_flows
+    global runtime, llm_runtime, cu_ledger, drive, comfy, workflows, tasks, gallery, oauth_flows
+    from .cu_accounting import CuLedger
+    from .llm_runtime import LlmRuntime
     from .runtime import Runtime
     from .drive import Drive
     from .comfy import Comfy
     from .workflows import WorkflowStore
     from .tasks import Tasks
     from .oauth_flow import OAuthFlowManager
-    runtime = Runtime(settings, emit)
+    cu_ledger = CuLedger(DATA / 'cu_ledger.json')
+    runtime = Runtime(
+        settings,
+        emit,
+        cu_ledger=cu_ledger,
+        protected_endpoints=_protected_for_image,
+        scope='image',
+        active_runtimes_provider=_active_runtimes_snapshot,
+    )
+    llm_runtime = LlmRuntime(
+        settings,
+        emit,
+        cu_ledger=cu_ledger,
+        protected_endpoints=_protected_for_llm,
+        scope='llm',
+        active_runtimes_provider=_active_runtimes_snapshot,
+        data_dir=DATA,
+    )
     drive = Drive(settings)
     comfy = Comfy(runtime)
     workflows = WorkflowStore(DATA)
@@ -115,7 +218,7 @@ async def lifespan(app):
         task.cancel()
 
 
-app = FastAPI(title='Drawing Studio', version='1.0.46', lifespan=lifespan)
+app = FastAPI(title='Drawing Studio', version='1.0.47', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -135,7 +238,7 @@ async def authenticate(request: Request, call_next):
             return JSONResponse({'detail': exc.detail}, status_code=exc.status_code)
     started = time.monotonic()
     response = await call_next(request)
-    if request.url.path.startswith('/v1/'):
+    if request.url.path.startswith(('/v1/', '/api/llm/v1/')):
         db.save('requests', {'path': request.url.path, 'status': response.status_code, 'duration': round(time.monotonic() - started, 3), 'key_id': getattr(request.state, 'identity', '')})
     response.headers['X-Content-Type-Options'] = 'nosniff'
     return response
@@ -153,7 +256,7 @@ async def runtime_error(request, exc):
 
 @app.get('/api/health')
 async def health():
-    return {'ok': True, 'version': '1.0.46'}
+    return {'ok': True, 'version': '1.0.47'}
 
 
 @app.get('/api/auth/status')
@@ -447,6 +550,17 @@ async def oauth_create_colab_account(request: Request):
     return res
 
 
+def _is_llm_runtime_active_for_account_switch():
+    if llm_runtime is None:
+        return False
+    h = getattr(llm_runtime, 'handle', None) or {}
+    return bool(h.get('endpoint') or h.get('state') in {
+        'allocating', 'waiting_for_capacity', 'bootstrapping',
+        'downloading_binary', 'downloading_model', 'starting_llm',
+        'ready', 'stopping', 'allocation_unknown',
+    })
+
+
 @app.delete('/api/oauth/colab/accounts/{account_id}')
 async def oauth_delete_colab_account(account_id: str, request: Request):
     from .oauth_flow import resolve_callback_url
@@ -458,6 +572,9 @@ async def oauth_delete_colab_account(account_id: str, request: Request):
     bound = (getattr(runtime, 'handle', None) or {}).get('colab_account') if runtime else None
     if _is_runtime_active_for_account_switch() and bound == target:
         raise HTTPException(409, '该 Colab 账号正在运行或抢卡中，请先关机或停止抢卡后再删除')
+    llm_bound = (getattr(llm_runtime, 'handle', None) or {}).get('colab_account') if llm_runtime else None
+    if _is_llm_runtime_active_for_account_switch() and llm_bound == target:
+        raise HTTPException(409, '该 Colab 账号正在运行大模型或抢卡中，请先关闭大模型后再删除')
     try:
         return _oauth_manager().delete_colab_account(
             db,
@@ -492,6 +609,9 @@ async def oauth_select_colab_account(request: Request):
     if runtime is not None:
         runtime._quota = None
         runtime._quota_checked = 0.0
+    if llm_runtime is not None:
+        llm_runtime._quota = None
+        llm_runtime._quota_checked = 0.0
     return {
         'ok': True,
         'active_colab_account': target,
@@ -547,6 +667,7 @@ async def start_runtime(request: Request):
         db.save('settings', {'id': 'main', 'active_colab_account': account_id})
         runtime._quota = None
         runtime._quota_checked = 0.0
+    _reset_gpu_model_states(reason='runtime_starting', new_endpoint='')
     spawn(runtime.start(gpu, mode, reserved=True, account_id=account_id, **policy_kwargs))
     return accepted
 
@@ -554,6 +675,7 @@ async def start_runtime(request: Request):
 @app.post('/api/runtime/stop')
 async def stop_runtime():
     res = await runtime.stop(reason='手动关机', trigger='manual')
+    _reset_gpu_model_states(reason='manual_stop', new_endpoint='')
     _invalidate_task_caches()
     return res
 
@@ -561,6 +683,7 @@ async def stop_runtime():
 @app.post('/api/runtime/reset')
 async def reset_runtime():
     res = await runtime.reset()
+    _reset_gpu_model_states(reason='runtime_reset', new_endpoint='')
     _invalidate_task_caches()
     return res
 
@@ -568,6 +691,7 @@ async def reset_runtime():
 @app.post('/api/runtime/recover')
 async def recover_runtime():
     res = await runtime.reset()
+    _reset_gpu_model_states(reason='runtime_recover', new_endpoint='')
     _invalidate_task_caches()
     return res
 
@@ -650,7 +774,92 @@ async def idle_watchdog_tick(*, now=None):
     log.info('Idle watchdog stopping runtime: %s (mode=%s, ready_at=%s, anchor=%s)',
              reason, _effective_runtime_mode(latest_state, latest_config), latest_state.get('ready_at'), latest_last)
     await runtime.stop(reason=reason, trigger='idle_watchdog', require_ready=True)
+    _reset_gpu_model_states(reason='idle_watchdog', new_endpoint='')
     _invalidate_task_caches()
+    return True
+
+
+def _get_cu_ledger():
+    global cu_ledger
+    if cu_ledger is None:
+        from .cu_accounting import CuLedger
+        cu_ledger = CuLedger(DATA / 'cu_ledger.json')
+    return cu_ledger
+
+
+def _get_llm_runtime():
+    global llm_runtime
+    if llm_runtime is None:
+        from .llm_runtime import LlmRuntime
+        llm_runtime = LlmRuntime(
+            settings,
+            emit,
+            cu_ledger=_get_cu_ledger(),
+            protected_endpoints=_protected_for_llm,
+            scope='llm',
+            active_runtimes_provider=_active_runtimes_snapshot,
+            data_dir=DATA,
+        )
+    return llm_runtime
+
+
+def _compute_llm_idle_anchor(state, *, now=None):
+    cur = float(now if now is not None else time.time())
+    ready_at = (state or {}).get('ready_at')
+    floor = float(ready_at) if ready_at is not None else float((state or {}).get('last_activity') or (state or {}).get('started_at') or cur)
+    candidates = [floor]
+    for raw in (
+        (state or {}).get('last_activity'),
+        getattr(llm_runtime, 'last_activity', None),
+    ):
+        if raw is None:
+            continue
+        val = float(raw)
+        if floor <= val <= cur + 5.0:
+            candidates.append(val)
+    return max(candidates)
+
+
+async def llm_idle_watchdog_tick(*, now=None):
+    if llm_runtime is None:
+        return False
+    state = await llm_runtime.status()
+    cfg = llm_runtime.get_config() if hasattr(llm_runtime, 'get_config') else {}
+    if state.get('state') != 'ready' or _effective_runtime_mode(state, cfg) == 'persistent':
+        return False
+    if int(getattr(llm_runtime, '_active_requests', 0) or 0) > 0:
+        return False
+    try:
+        idle_minutes = float(cfg.get('idle_minutes', 60))
+    except (TypeError, ValueError):
+        idle_minutes = 60.0
+    threshold_s = max(1.0, idle_minutes) * 60.0
+    cur = float(now if now is not None else time.time())
+    last = _compute_llm_idle_anchor(state, now=cur)
+    idle_s = cur - last
+    if idle_s <= threshold_s:
+        return False
+    latest_handle = llm_runtime.handle if isinstance(getattr(llm_runtime, 'handle', None), dict) else {}
+    latest_state = {**state, **latest_handle}
+    if 'last_activity' in state and state.get('last_activity') is not None:
+        h_act = latest_handle.get('last_activity')
+        s_act = float(state['last_activity'])
+        latest_state['last_activity'] = max(s_act, float(h_act)) if h_act is not None else s_act
+    latest_cfg = llm_runtime.get_config() if hasattr(llm_runtime, 'get_config') else {}
+    if latest_state.get('state') != 'ready' or _effective_runtime_mode(latest_state, latest_cfg) == 'persistent':
+        return False
+    if int(getattr(llm_runtime, '_active_requests', 0) or 0) > 0:
+        return False
+    if now is None:
+        cur = time.time()
+    latest_last = _compute_llm_idle_anchor(latest_state, now=cur)
+    idle_s = cur - latest_last
+    if idle_s <= threshold_s:
+        return False
+    idle_min = idle_s / 60.0
+    reason = f'大模型空闲超时自动关机（已空闲 {idle_min:.1f} 分钟 > 阈值 {idle_minutes:g} 分钟）'
+    log.info('Idle watchdog stopping LLM runtime: %s', reason)
+    await llm_runtime.stop(reason=reason, trigger='idle_watchdog', require_ready=True)
     return True
 
 
@@ -659,14 +868,110 @@ async def idle_watchdog():
         try:
             await asyncio.sleep(30)
             await idle_watchdog_tick()
+            await llm_idle_watchdog_tick()
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception('Idle watchdog tick failed')
 
 
+@app.get('/api/llm/presets')
+async def llm_presets():
+    from .llm_runtime import DEFAULT_LLM_CONFIG, LLM_PRESETS, public_llm_config
+    return {'presets': LLM_PRESETS, 'default_config': public_llm_config(DEFAULT_LLM_CONFIG)}
+
+
+@app.get('/api/llm/runtime')
+async def llm_runtime_status():
+    return await _get_llm_runtime().status()
+
+
+@app.get('/api/llm/runtime/gpus')
+async def llm_gpu_list(account_id: str | None = None):
+    return await _get_llm_runtime().gpus(account_id=account_id)
+
+
+@app.get('/api/llm/runtime/logs')
+async def llm_runtime_logs(lines: int = 120):
+    rt = _get_llm_runtime()
+    st = await rt.status()
+    server_log = ''
+    if st.get('endpoint'):
+        try:
+            server_log = await rt.read_server_logs(lines=lines)
+        except Exception:
+            server_log = ''
+    return {'logs': st.get('logs', []), 'server_log': server_log}
+
+
+@app.patch('/api/llm/config')
+async def update_llm_config(request: Request):
+    body = await request.json()
+    try:
+        return {'ok': True, 'config': _get_llm_runtime().update_config(body)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.post('/api/llm/runtime/start', status_code=202)
+async def start_llm_runtime(request: Request):
+    raw = await request.body()
+    body = json.loads(raw) if raw else {}
+    rt = _get_llm_runtime()
+    try:
+        accepted = rt.reserve_start(body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+    spawn(rt.start(body, reserved=True))
+    return accepted
+
+
+@app.post('/api/llm/runtime/stop')
+async def stop_llm_runtime():
+    return await _get_llm_runtime().stop(reason='手动关机', trigger='manual')
+
+
+@app.post('/api/llm/runtime/reset')
+async def reset_llm_runtime():
+    return await _get_llm_runtime().reset()
+
+
+@app.post('/api/llm/runtime/restart')
+async def restart_llm_runtime():
+    return await _get_llm_runtime().restart_server()
+
+
+@app.get('/api/cu/summary')
+async def cu_summary():
+    ledger = _get_cu_ledger()
+    aid = (settings().get('active_colab_account') or 'default')
+    if runtime is not None:
+        try:
+            await asyncio.wait_for(runtime.quota(), timeout=6)
+        except Exception:
+            pass
+        aid = runtime._effective_account_id()
+    return ledger.summary(account_id=aid)
+
+
+@app.post('/api/cu/reset-totals')
+async def reset_cu_totals(request: Request):
+    raw = await request.body()
+    body = json.loads(raw) if raw else {}
+    scope = body.get('scope') if isinstance(body, dict) else None
+    try:
+        return _get_cu_ledger().reset_totals(scope=scope)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
 @app.get('/api/models')
 async def list_models(kind: str = '', q: str = '', favorite: bool = False, status: str = ''):
+    rt_handle = getattr(runtime, 'handle', None) if runtime is not None else None
+    if isinstance(rt_handle, dict) and rt_handle.get('state') == 'off' and not any(lock.locked() for lock in sync_locks.values()):
+        _reset_gpu_model_states(reason='runtime_off_poll', include_syncing=False)
     rows = db.list('models')
     if kind:
         rows = [r for r in rows if r.get('kind') == kind]
@@ -681,8 +986,24 @@ async def list_models(kind: str = '', q: str = '', favorite: bool = False, statu
 
 @app.post('/api/models/scan')
 async def scan_models():
-    rows = await drive.scan()
+    scan_fn = drive.scan
+    try:
+        sig = inspect.signature(scan_fn)
+        if 'init_if_missing' in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            rows = await scan_fn(init_if_missing=True)
+        else:
+            rows = await scan_fn()
+    except (TypeError, ValueError):
+        rows = await scan_fn()
+    for ghost in db.list('models'):
+        if not (ghost.get('drive_file_id') or ghost.get('file_id')) and not ghost.get('name') and not ghost.get('size') and not ghost.get('kind'):
+            db.delete('models', ghost['id'])
     existing = {r.get('drive_file_id', r['id']): r for r in db.list('models')}
+    rt_state = await runtime.status() if runtime is not None else {}
+    rt_ready = rt_state.get('state', rt_state.get('status')) == 'ready'
+    rt_ep = rt_state.get('endpoint') or ''
+    prev_ep = (db.get('settings', 'main') or {}).get('last_gpu_endpoint') or ''
+    same_instance = rt_ready and (not prev_ep or not rt_ep or rt_ep == prev_ep)
     result = []
     for row in rows:
         file_id = row.get('drive_file_id') or row['id']
@@ -690,8 +1011,19 @@ async def scan_models():
         row['id'] = old.get('id', file_id)
         row.setdefault('status', 'drive')
         row['modified_time'] = row.get('modified_time') or row.get('modified_at') or row.get('modifiedTime')
-        if old.get('modified_time') == row.get('modified_time') and old.get('size') == row.get('size'):
+        if same_instance and old.get('modified_time') == row.get('modified_time') and old.get('size') == row.get('size'):
             row['status'] = old.get('status', row['status'])
+            if old.get('gpu_path') is not None:
+                row['gpu_path'] = old.get('gpu_path')
+            for keep in ('downloaded_bytes', 'total_bytes', 'download_progress'):
+                if old.get(keep) is not None:
+                    row[keep] = old[keep]
+        else:
+            row['status'] = 'drive'
+            row['stage'] = 'drive'
+            row['gpu_path'] = None
+            row['downloaded_bytes'] = 0
+            row['download_progress'] = None
         for field in ('favorite', 'tags', 'trigger_words', 'recommended_weight', 'family', 'cover', 'notes', 'defaults'):
             if field in old:
                 row[field] = old[field]
@@ -725,12 +1057,32 @@ def _sync_semaphore():
 
 
 async def sync_model(model_or_id, on_progress=None, *, use_semaphore=False):
-    import inspect
     from contextlib import nullcontext
     from .tasks import TaskCancelled
-    row = model_or_id if isinstance(model_or_id, dict) else db.get('models', model_or_id)
-    if not row:
-        raise RuntimeError('模型不在 Drive 索引中，请先扫描')
+    if isinstance(model_or_id, dict):
+        cand_id = model_or_id.get('id')
+        existing = db.get('models', cand_id) if cand_id else None
+        if existing is None:
+            ref_names = {
+                v for v in (cand_id, model_or_id.get('comfy_name'), model_or_id.get('filename'), model_or_id.get('name'))
+                if v
+            }
+            if ref_names:
+                matches = [
+                    m for m in db.list('models')
+                    if (m.get('drive_file_id') or m.get('file_id'))
+                    and (m.get('id') in ref_names or m.get('filename') in ref_names or m.get('name') in ref_names)
+                ]
+                existing = matches[0] if matches else None
+        row = {**existing, **model_or_id, 'id': existing['id']} if existing else dict(model_or_id)
+        if (model_or_id.get('unindexed') and existing is None) or (existing is None and not (row.get('drive_file_id') or row.get('file_id'))):
+            hint_kind = row.get('kind') or 'checkpoints'
+            hint_name = row.get('filename') or row.get('comfy_name') or row.get('name') or row.get('id') or '未知模型'
+            raise RuntimeError(f'模型尚未在 Google Drive 中找到，请先上传至 DrawingStudio/models/{hint_kind}/{hint_name} 后点击「模型 → 扫描新模型」')
+    else:
+        row = db.get('models', model_or_id)
+        if not row:
+            raise RuntimeError('模型不在 Drive 索引中，请先扫描')
     model_id = row['id']
     sem = _sync_semaphore() if use_semaphore else None
     lock = sync_locks.setdefault(model_id, asyncio.Lock())
@@ -1360,9 +1712,120 @@ async def events(request: Request):
     )
 
 
+def _llm_api_error(message, code='llm_not_ready', status=503):
+    return JSONResponse({'error': {'message': message, 'type': 'server_error', 'code': code}}, status_code=status)
+
+
+async def _llm_models_list():
+    rt = _get_llm_runtime()
+    if rt.handle.get('state') == 'ready':
+        try:
+            status_code, _, raw_bytes = await rt.proxy_http('GET', '/v1/models', timeout=20.0)
+            if status_code == 200:
+                parsed = json.loads(raw_bytes.decode('utf-8'))
+                if isinstance(parsed, dict) and isinstance(parsed.get('data'), list):
+                    return parsed
+        except Exception:
+            pass
+    cfg = rt.get_config()
+    alias = rt.handle.get('model_alias') or cfg.get('model_alias') or 'qwen3.8-27b-uncensored'
+    ids = list(rt.handle.get('loaded_models') or []) or [alias]
+    ready = rt.handle.get('state') == 'ready'
+    now_i = int(time.time())
+    return {
+        'object': 'list',
+        'data': [
+            {
+                'id': mid,
+                'object': 'model',
+                'created': now_i,
+                'owned_by': 'drawing-studio-llm',
+                'ready': ready,
+            }
+            for mid in ids
+        ],
+    }
+
+
+async def _llm_proxy_request(target_path: str, request: Request):
+    from .runtime import AdapterError
+    rt = _get_llm_runtime()
+    if rt.handle.get('state') != 'ready':
+        return _llm_api_error('大模型服务未就绪，请先在「大模型」页启动 GPU', code='llm_not_ready', status=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return api_error('请求体必须是有效的 JSON', 'invalid_json', 400)
+    if not isinstance(body, dict):
+        return api_error('请求体必须是 JSON 对象', 'invalid_json', 400)
+
+    try:
+        if bool(body.get('stream')):
+            status_code, content_type, byte_iter = await rt.open_stream('POST', target_path, payload=body, timeout=600.0)
+            media = (content_type or 'text/event-stream').split(';')[0].strip() or 'text/event-stream'
+            return StreamingResponse(
+                byte_iter,
+                status_code=status_code,
+                media_type=media,
+                headers={'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no'},
+            )
+        status_code, resp_headers, raw_bytes = await rt.proxy_http('POST', target_path, payload=body, timeout=300.0)
+        media = (resp_headers.get('content-type') or 'application/json').split(';')[0].strip() or 'application/json'
+        return Response(content=raw_bytes, status_code=status_code, media_type=media)
+    except AdapterError as exc:
+        return _llm_api_error(str(exc), code='llm_proxy_error', status=503)
+
+
+@app.get('/api/llm/v1/models')
+async def llm_openai_models():
+    return await _llm_models_list()
+
+
+@app.post('/api/llm/v1/chat/completions')
+async def llm_chat_completions(request: Request):
+    return await _llm_proxy_request('/v1/chat/completions', request)
+
+
+@app.post('/api/llm/v1/completions')
+async def llm_completions(request: Request):
+    return await _llm_proxy_request('/v1/completions', request)
+
+
+@app.post('/api/llm/v1/embeddings')
+async def llm_embeddings(request: Request):
+    return await _llm_proxy_request('/v1/embeddings', request)
+
+
 @app.get('/v1/models')
 async def openai_models():
-    return {'object': 'list', 'data': [{'id': r['id'], 'object': 'model', 'created': int(time.time()), 'owned_by': 'drawing-studio'} for r in db.list('models') if r.get('kind') in {'checkpoint', 'checkpoints'}]}
+    now_i = int(time.time())
+    data = [{'id': r['id'], 'object': 'model', 'created': now_i, 'owned_by': 'drawing-studio'} for r in db.list('models') if r.get('kind') in {'checkpoint', 'checkpoints'}]
+    seen = {item['id'] for item in data}
+    try:
+        llm_list = await _llm_models_list()
+        for item in llm_list.get('data') or []:
+            mid = item.get('id')
+            if mid and mid not in seen:
+                seen.add(mid)
+                data.append(item)
+    except Exception:
+        pass
+    return {'object': 'list', 'data': data}
+
+
+@app.post('/v1/chat/completions')
+async def openai_chat_completions(request: Request):
+    return await _llm_proxy_request('/v1/chat/completions', request)
+
+
+@app.post('/v1/completions')
+async def openai_completions(request: Request):
+    return await _llm_proxy_request('/v1/completions', request)
+
+
+@app.post('/v1/embeddings')
+async def openai_embeddings(request: Request):
+    return await _llm_proxy_request('/v1/embeddings', request)
 
 
 def api_error(message, code, status):

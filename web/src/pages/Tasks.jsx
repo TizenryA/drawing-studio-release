@@ -295,6 +295,12 @@ export default function Tasks({ tasks, models, workflows = [], runtime, refresh,
               </div>
             )}
 
+            {!running && ['failed', 'cancelled'].includes(t.status) && Number(t.downloaded_bytes) > 0 && (
+              <div className="stack" style={{ gap: '4px', marginTop: '2px' }}>
+                <TaskProgress task={t} />
+              </div>
+            )}
+
             {t.status === 'failed' && t.error && (
               <p className="error-text small truncate" style={{ marginTop: '2px' }}>{t.error}</p>
             )}

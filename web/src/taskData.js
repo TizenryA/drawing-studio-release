@@ -412,3 +412,25 @@ export function workflowQuickSpec(w) {
   if (latent?.width && latent?.height) parts.push(`${latent.width}×${latent.height}`);
   return parts.join(' · ');
 }
+
+export function formatRetainedSyncProgress(item, isModel = false) {
+  if (!item || typeof item !== 'object') return null;
+  const stage = String(item.stage || item.status || '').toLowerCase();
+  if (!['failed', 'cancelled', 'error'].includes(stage)) return null;
+  const downloaded = Number(item.downloaded_bytes);
+  if (!Number.isFinite(downloaded) || downloaded <= 0) return null;
+  const rawTotal = Number(item.total_bytes);
+  const total = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : null;
+  const rawProg = Number(item.download_progress);
+  const percent =
+    total != null
+      ? Math.min(100, (downloaded / total) * 100)
+      : Number.isFinite(rawProg) && rawProg >= 0
+        ? Math.min(100, rawProg * 100)
+        : null;
+  const gb = bytes => (bytes / 1073741824).toFixed(2);
+  const bytesText = total != null ? `${gb(downloaded)} / ${gb(total)} GB` : `${gb(downloaded)} GB`;
+  const name = item.model_name || item.filename || (isModel ? item.name : '') || '';
+  const summary = `断点已保留${!isModel && name ? ` · ${name}` : ''} · ${bytesText}${percent != null ? ` · ${Math.round(percent)}%` : ''} · 重试将自动续传`;
+  return { name, downloaded, total, bytesText, percent, summary };
+}

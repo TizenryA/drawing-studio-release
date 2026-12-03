@@ -556,7 +556,7 @@ function OAuthAccountCard({
             <div className="stack">
               <div className="row between wrap" style={{ gap: '8px' }}>
                 <small className="muted">
-                  可在 Google Cloud Console 创建 OAuth 客户端后直接上传 `client_secret_*.json` 自动填入。
+                  可在 Google Cloud Console 创建「桌面应用 (Desktop app)」OAuth 客户端后，直接上传 <code>client_secret_*.json</code> 自动填入。
                 </small>
                 <input ref={clientFileRef} type="file" accept=".json,application/json" hidden onChange={handleClientFile} />
                 <Button className="mini-btn" onClick={() => clientFileRef.current?.click()}>
@@ -564,6 +564,35 @@ function OAuthAccountCard({
                   读取 client_secret.json
                 </Button>
               </div>
+              <details className="oauth-step-box">
+                <summary className="small" style={{ cursor: 'pointer', fontWeight: 560 }}>
+                  首次配置 GCP OAuth？点此查看直跳链接与避坑提示
+                </summary>
+                <ol className="small muted stack" style={{ gap: '4px', margin: '8px 0 0 18px', padding: 0 }}>
+                  <li>
+                    <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener noreferrer">
+                      1. 新建或选择一个 Google Cloud 项目
+                    </a>
+                  </li>
+                  <li>
+                    <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener noreferrer">
+                      2. 启用 Google Drive API（必选）
+                    </a>
+                  </li>
+                  <li>
+                    <a href="https://console.cloud.google.com/auth/audience" target="_blank" rel="noopener noreferrer">
+                      3. 配置 OAuth 同意屏幕（外部 External / 测试模式）
+                    </a>
+                    {' '}· <strong>务必在「测试用户 / Test users」中同时加入你的 Colab 与 Drive Gmail 邮箱</strong>，否则会报 <code>403 access_denied</code>。
+                  </li>
+                  <li>
+                    <a href="https://console.cloud.google.com/auth/clients/create" target="_blank" rel="noopener noreferrer">
+                      4. 创建 OAuth 客户端（应用类型选「桌面应用 / Desktop app」）
+                    </a>
+                    {' '}并下载 <code>client_secret_*.json</code> 上传到上方按钮（Colab 与多个 Drive 账号可共用同一组客户端凭证）。
+                  </li>
+                </ol>
+              </details>
 
               <div className="grid-two">
                 <Field

@@ -554,10 +554,67 @@ class Tasks:
         self._object_info_cache[key] = {"ts": time.monotonic(), "nodes": merged}
         return merged, False
 
+    @staticmethod
+    def _model_drive_hint(model):
+        kind = str(model.get("kind") or "checkpoints")
+        aliases = {
+            "checkpoint": "checkpoints",
+            "lora": "loras",
+            "upscale": "upscale_models",
+            "upscaler": "upscale_models",
+            "SEEDVR2": "seedvr2",
+        }
+        folder = aliases.get(kind, kind)
+        fname = model.get("filename") or model.get("comfy_name") or model.get("name") or model.get("id") or "未知模型"
+        return f"DrawingStudio/models/{folder}/{fname}"
+
     async def _sync(self, row, info):
         # Check each exact loader field on this runtime, never registry status
         # or an unrelated node's enum with the same filename.
-        for model in self._missing_models(row, info):
+        missing = self._missing_models(row, info)
+        if not missing:
+            return self.db.get("tasks", row["id"]) or row
+
+        catalog = self.db.list("models") or []
+        resolved_missing = []
+        unindexed_missing = []
+        for model in missing:
+            if model.get("unindexed"):
+                ref_names = {
+                    v for v in (model.get("id"), model.get("comfy_name"), model.get("filename"), model.get("name"))
+                    if v
+                }
+                matches = [
+                    m for m in catalog
+                    if (m.get("drive_file_id") or m.get("file_id"))
+                    and (
+                        m.get("id") in ref_names
+                        or m.get("comfy_name") in ref_names
+                        or m.get("filename") in ref_names
+                        or m.get("name") in ref_names
+                    )
+                ]
+                matches.sort(
+                    key=lambda m: (m.get("kind") == model.get("kind"), m.get("status") in ("ready", "cached")),
+                    reverse=True,
+                )
+                if matches:
+                    merged = copy.deepcopy(matches[0])
+                    merged["comfy_name"] = model["comfy_name"]
+                    merged.setdefault("kind", model.get("kind"))
+                    resolved_missing.append(merged)
+                else:
+                    unindexed_missing.append(model)
+            else:
+                resolved_missing.append(model)
+
+        if unindexed_missing:
+            hints = "、".join(self._model_drive_hint(m) for m in unindexed_missing)
+            raise RuntimeError(
+                f"以下工作流所需模型尚未在 Google Drive 中找到，请先上传至对应目录后点击「模型 → 扫描新模型」：{hints}"
+            )
+
+        for model in resolved_missing:
             name = model["comfy_name"]
             self._check_cancel(row["id"])
             async def report(progress):
@@ -565,7 +622,11 @@ class Tasks:
                 current = self.db.get("tasks", row["id"])
                 if not current or current.get("status") in TERMINAL:
                     raise TaskCancelled()
-                fields = {k: progress.get(k) for k in ("filename", "downloaded_bytes", "total_bytes", "download_progress")}
+                fields = {
+                    k: progress[k]
+                    for k in ("filename", "downloaded_bytes", "total_bytes", "download_progress")
+                    if k in progress and progress[k] is not None
+                }
                 await self._save(current, stage="syncing", progress=None, model_id=model.get("id"),
                                  download_stage=progress.get("stage"), **fields)
 

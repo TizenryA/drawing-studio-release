@@ -1,0 +1,481 @@
+"""Offline unit tests for CuLedger split accounting, LlmRuntime isolation, OpenAI proxy routes, and bootstrapper."""
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+if 'DRAWING_DATA' not in os.environ:
+    os.environ['DRAWING_DATA'] = tempfile.mkdtemp(prefix='drawing-test-llm-')
+
+from . import main
+from .cu_accounting import CuLedger
+from .llm_runtime import LlmRuntime, normalize_llm_config
+from .runtime import Runtime, TunnelRequestError
+import colab.llm_bootstrap as llm_bootstrap
+from colab.llm_bootstrap import build_server_argv, validate_hf_repo_id, validate_safe_relpath
+
+
+def _write_colab_cred(path: Path, name: str = 'colab.json') -> Path:
+    target = path / name
+    target.write_text(json.dumps({
+        'client_id': 'cid-test',
+        'client_secret': 'sec-test',
+        'refresh_token': '1//ref-test',
+        'access_token': 'ya29.tok-test',
+        'expires_at': 9999999999,
+    }))
+    return target
+
+
+class CuAccountingTests(unittest.TestCase):
+    def test_single_and_dual_runtime_split_and_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / 'cu_ledger.json'
+            ledger = CuLedger(ledger_path)
+
+            # 1) Start image alone on G4 at t=1000, balance=3500
+            ledger.start_session('image', account_id='account4', gpu='G4', endpoint='ep-img', started_at=1000.0, start_balance=3500.0)
+            # Observed alone for 1800s (0.5h) at 12.0 CU/h -> drops 6.0 CU
+            ledger.record_sample(
+                'account4',
+                balance=3494.0,
+                consumption_rate=12.0,
+                assignments_count=1,
+                active_runtimes=[{'scope': 'image', 'account_id': 'account4', 'gpu': 'G4', 'endpoint': 'ep-img', 'active': True}],
+                now=2800.0,
+            )
+            img_m = ledger.scope_metrics('image', now=2800.0)
+            self.assertAlmostEqual(img_m['session_cu_used'], 6.0, places=3)
+            self.assertEqual(img_m['rate_hourly'], 12.0)
+
+            # 2) Start llm on L4 concurrently on same account4 at t=2800
+            ledger.start_session('llm', account_id='account4', gpu='L4', model='qwen3.8-27b-uncensored', endpoint='ep-llm', started_at=2800.0, start_balance=3494.0)
+            # Both run together for 3600s (1.0h); total rate=16.80 CU/h (infers L4 = 4.80), balance drops by 16.80
+            ledger.record_sample(
+                'account4',
+                balance=3477.2,
+                consumption_rate=16.8,
+                assignments_count=2,
+                active_runtimes=[
+                    {'scope': 'image', 'account_id': 'account4', 'gpu': 'G4', 'endpoint': 'ep-img', 'active': True},
+                    {'scope': 'llm', 'account_id': 'account4', 'gpu': 'L4', 'model': 'qwen3.8-27b-uncensored', 'endpoint': 'ep-llm', 'active': True},
+                ],
+                now=6400.0,
+            )
+            img_after = ledger.scope_metrics('image', now=6400.0)
+            llm_after = ledger.scope_metrics('llm', now=6400.0)
+            self.assertTrue(img_after['shared_account'])
+            self.assertTrue(llm_after['shared_account'])
+            # image burned 6.0 (alone) + 12.0 (concurrent) = 18.0
+            self.assertAlmostEqual(img_after['session_cu_used'], 18.0, places=2)
+            # llm burned 4.80 (concurrent)
+            self.assertAlmostEqual(llm_after['session_cu_used'], 4.8, places=2)
+            self.assertAlmostEqual(llm_after['rate_hourly'], 4.8, places=2)
+
+            # 3) End llm session and check persistence reload
+            rec = ledger.end_session('llm', reason='manual', ended_at=6400.0)
+            self.assertAlmostEqual(rec['cu_used'], 4.8, places=2)
+
+            reloaded = CuLedger(ledger_path)
+            self.assertAlmostEqual(reloaded.scope_metrics('llm', now=6400.0)['total_cu_used'], 4.8, places=2)
+            self.assertAlmostEqual(reloaded.scope_metrics('image', now=6400.0)['session_cu_used'], 18.0, places=2)
+
+            # 4) reset_totals resets completed history without harming active image session
+            reloaded.reset_totals()
+            self.assertEqual(reloaded.scope_metrics('llm', now=6400.0)['total_cu_used'], 0.0)
+            self.assertTrue(reloaded.scope_metrics('image', now=6400.0)['active'])
+
+    def test_external_session_cap_and_idle_gap_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = CuLedger(Path(tmp) / 'cu_ledger.json')
+            # First session closes at balance 3500.0
+            ledger.start_session('llm', account_id='account4', gpu='L4', endpoint='ep-1', started_at=100.0, start_balance=3500.0)
+            ledger.record_sample('account4', balance=3500.0, consumption_rate=4.8, assignments_count=1, now=100.0)
+            ledger.end_session('llm', ended_at=100.0)
+
+            # Days later, external notebook dropped balance to 3400.0 before new session starts
+            ledger.start_session('llm', account_id='account4', gpu='L4', endpoint='ep-2', started_at=10000.0, start_balance=3400.0)
+            # External notebook ALSO running concurrently (assignments_count=2, only 1 tracked) for 1800s; balance drops 10.0
+            ledger.record_sample(
+                'account4',
+                balance=3390.0,
+                consumption_rate=16.0,
+                assignments_count=2,
+                active_runtimes=[{'scope': 'llm', 'account_id': 'account4', 'gpu': 'L4', 'endpoint': 'ep-2', 'active': True}],
+                now=11800.0,
+            )
+            m = ledger.scope_metrics('llm', now=11800.0)
+            # Tracked L4 (learned 4.8 CU/h from ep-1 * 0.5h = 2.40) must NOT absorb external 10.0 CU drop
+            self.assertAlmostEqual(m['session_cu_used'], 2.4, places=2)
+
+    def test_cu_ledger_end_session_with_none_measured_rate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = CuLedger(Path(tmp) / 'cu_ledger.json')
+            ledger.start_session('llm', account_id='account4', gpu='L4', model='qwen3.8-27b-uncensored', endpoint=None, started_at=1000.0, start_balance=3500.0)
+            rec = ledger.end_session('llm', reason='failed', ended_at=1005.0)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec['reason'], 'failed')
+            self.assertIsNone(ledger.data['scopes']['llm']['active_session'])
+            self.assertFalse(ledger.scope_metrics('llm', now=1005.0)['active'])
+
+
+class CrossRuntimeProtectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reset_never_unassigns_sibling_or_baseline_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cred = _write_colab_cred(root)
+            ledger = CuLedger(root / 'cu_ledger.json')
+
+            unassigned = []
+            img_rt = None
+            llm_rt = None
+
+            img_rt = Runtime(
+                lambda: {'colab_credentials_file': str(cred), 'mode': 'temporary'},
+                cu_ledger=ledger,
+                protected_endpoints=lambda: [llm_rt.handle.get('endpoint')] if llm_rt and llm_rt.handle.get('endpoint') else [],
+                scope='image',
+            )
+            img_rt.path = root / 'runtime.json'
+
+            llm_rt = LlmRuntime(
+                lambda: {'colab_credentials_file': str(cred), 'mode': 'temporary'},
+                cu_ledger=ledger,
+                protected_endpoints=lambda: [img_rt.handle.get('endpoint')] if img_rt and img_rt.handle.get('endpoint') else [],
+                scope='llm',
+                data_dir=root,
+            )
+
+            # Suppose external notebook ep-ext + llm ep-llm + image ep-img are all active on Colab
+            all_rows = [
+                {'endpoint': 'ep-ext', 'runtimeProxyInfo': {'url': 'https://ext', 'token': 't0'}},
+                {'endpoint': 'ep-llm', 'runtimeProxyInfo': {'url': 'https://llm', 'token': 't1'}},
+                {'endpoint': 'ep-img', 'runtimeProxyInfo': {'url': 'https://img', 'token': 't2'}},
+            ]
+
+            async def fake_assignments(account_id=None):
+                return list(all_rows)
+
+            async def fake_tun(method, path, params=None, headers=None, account_id=None):
+                if path.startswith('/tun/m/unassign/'):
+                    ep = path.rsplit('/', 1)[-1]
+                    if method == 'GET':
+                        return {'token': 'tok-' + ep}
+                    unassigned.append(ep)
+                    all_rows[:] = [row for row in all_rows if row.get('endpoint') != ep]
+                return {}
+
+            img_rt._assignments = fake_assignments
+            img_rt._tun = fake_tun
+            llm_rt._assignments = fake_assignments
+            llm_rt._tun = fake_tun
+
+            img_rt.handle = {'state': 'error', 'endpoint': 'ep-img', 'baseline_endpoints': ['ep-ext']}
+            llm_rt.handle = {'state': 'ready', 'endpoint': 'ep-llm', 'baseline_endpoints': ['ep-ext']}
+
+            # Resetting image must only unassign ep-img, leaving ep-llm and ep-ext alone
+            await img_rt.reset()
+            self.assertEqual(unassigned, ['ep-img'])
+
+            # Now simulate allocation_unknown on image while ep-llm and ep-ext exist
+            unassigned.clear()
+            img_rt.handle = {'state': 'allocation_unknown', 'baseline_endpoints': ['ep-ext']}
+            stopped = await img_rt.stop(trigger='manual')
+            self.assertEqual(stopped['state'], 'off')
+            self.assertEqual(unassigned, [])
+
+            # And resetting llm must only unassign ep-llm
+            img_rt.handle = {'state': 'ready', 'endpoint': 'ep-img'}
+            await llm_rt.reset()
+            self.assertEqual(unassigned, ['ep-llm'])
+
+
+class LlmLifecycleAndBootstrapTests(unittest.IsolatedAsyncioTestCase):
+    def test_bootstrap_validators_and_argv(self):
+        self.assertEqual(validate_hf_repo_id('huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF'), 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF')
+        with self.assertRaises(ValueError):
+            validate_hf_repo_id('../bad/repo')
+        with self.assertRaises(ValueError):
+            validate_safe_relpath('../secret.gguf')
+        with self.assertRaises(ValueError):
+            validate_safe_relpath('/abs/path.gguf')
+
+        argv = build_server_argv(
+            '/content/DrawingStudioLLM/bin/llama-server',
+            '/content/DrawingStudioLLM/models/m.gguf',
+            {
+                'model_alias': 'qwen3.8-27b-uncensored',
+                'ctx_size': 32768,
+                'parallel': 2,
+                'kv_cache_type': 'q8_0',
+                'gpu_layers': 999,
+                'enable_thinking': False,
+            },
+            mmproj_path='/content/DrawingStudioLLM/models/mmproj.gguf',
+        )
+        self.assertIn('--host', argv)
+        self.assertIn('127.0.0.1', argv)
+        self.assertIn('--port', argv)
+        self.assertIn('18080', argv)
+        self.assertIn('--flash-attn', argv)
+        self.assertIn('--reasoning-budget', argv)
+        self.assertIn('0', argv)
+        self.assertIn('--mmproj', argv)
+
+    def test_needs_cudart_detects_missing_cuda_in_libggml_cuda(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp)
+            binary = bin_dir / 'llama-server'
+            cuda_so = bin_dir / 'libggml-cuda.so'
+            binary.write_bytes(b'')
+            cuda_so.write_bytes(b'')
+
+            class _FakeProc:
+                def __init__(self, stdout='', stderr='', returncode=0):
+                    self.stdout = stdout
+                    self.stderr = stderr
+                    self.returncode = returncode
+
+            def fake_run(cmd, **kwargs):
+                target = str(cmd[1])
+                if target.endswith('llama-server'):
+                    return _FakeProc('libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6\n')
+                if target.endswith('libggml-cuda.so'):
+                    return _FakeProc('\tlibcudart.so.12 => not found\n\tlibcublas.so.12 => not found\n')
+                return _FakeProc()
+
+            with patch.object(llm_bootstrap.subprocess, 'run', side_effect=fake_run):
+                self.assertTrue(llm_bootstrap._needs_cudart(binary))
+
+    async def test_llm_start_stop_and_idle_watchdog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cred = _write_colab_cred(root)
+            ledger = CuLedger(root / 'cu_ledger.json')
+            events = []
+
+            llm_rt = LlmRuntime(
+                lambda: {'colab_credentials_file': str(cred), 'mode': 'temporary'},
+                lambda ev, payload: events.append((ev, dict(payload))),
+                cu_ledger=ledger,
+                scope='llm',
+                data_dir=root,
+            )
+
+            released_eps = set()
+
+            async def fake_tun(method, path, params=None, headers=None, account_id=None):
+                if path == '/tun/m/ccu-info':
+                    return {
+                        'currentBalance': 3500.0,
+                        'consumptionRateHourly': 4.8,
+                        'assignmentsCount': 1 if llm_rt.handle.get('endpoint') and llm_rt.handle.get('endpoint') not in released_eps else 0,
+                        'eligibleGpus': ['L4', 'A100', 'G4'],
+                    }
+                if path == '/tun/m/assignments':
+                    ep = llm_rt.handle.get('endpoint')
+                    if ep and ep not in released_eps:
+                        return [{'endpoint': ep, 'runtimeProxyInfo': {'url': 'https://llm-proxy', 'token': 'ptok'}}]
+                    return []
+                if path == '/tun/m/assign':
+                    if method == 'GET':
+                        return {'token': 'assign-tok'}
+                    released_eps.discard('ep-llm-1')
+                    return {'endpoint': 'ep-llm-1', 'runtimeProxyInfo': {'url': 'https://llm-proxy', 'token': 'ptok'}}
+                if path.startswith('/tun/m/unassign/'):
+                    ep = path.rsplit('/', 1)[-1]
+                    if method == 'GET':
+                        return {'token': 'unassign-tok'}
+                    released_eps.add(ep)
+                    return {}
+                return {}
+
+            async def fake_execute(code, timeout=120, *, activity=True, interrupt_on_timeout=True, on_line=None):
+                if on_line:
+                    for stage in ('LLM_STAGE:binary', 'LLM_STAGE:model', 'LLM_STAGE:starting'):
+                        await on_line(stage)
+                return {
+                    'stdout': 'LLM_READY:' + json.dumps({
+                        'ok': True, 'port': 18080, 'gpu': 'NVIDIA L4', 'memory': '19500, 23034',
+                        'model_alias': 'qwen3.8-27b-uncensored', 'models': ['qwen3.8-27b-uncensored'],
+                    }) + '\n',
+                    'stderr': '',
+                    'executionError': None,
+                }
+
+            llm_rt._tun = fake_tun
+            llm_rt.execute = fake_execute
+
+            st = await llm_rt.start({'gpu': 'L4', 'mode': 'temporary', 'idle_minutes': 10})
+            self.assertEqual(st['state'], 'ready')
+            self.assertEqual(st['gpu'], 'L4')
+            self.assertEqual(st['model_alias'], 'qwen3.8-27b-uncensored')
+            stage_states = [ev_payload['state'] for _, ev_payload in events]
+            self.assertIn('downloading_binary', stage_states)
+            self.assertIn('downloading_model', stage_states)
+            self.assertIn('starting_llm', stage_states)
+
+            # Check independent llm_idle_watchdog_tick
+            with patch.object(main, 'llm_runtime', llm_rt), patch.object(main, 'runtime', None):
+                ready_at = llm_rt.handle['ready_at']
+                llm_rt._status_checked = 1e12  # avoid live HTTP probe in status()
+                self.assertFalse(await main.llm_idle_watchdog_tick(now=ready_at + 120.0))
+                llm_rt._active_requests = 1
+                self.assertFalse(await main.llm_idle_watchdog_tick(now=ready_at + 700.0))
+                llm_rt._active_requests = 0
+                self.assertTrue(await main.llm_idle_watchdog_tick(now=ready_at + 700.0))
+                self.assertEqual(llm_rt.handle['state'], 'off')
+                self.assertEqual(llm_rt.handle['stop_trigger'], 'idle_watchdog')
+
+    async def test_llm_start_503_failure_cleans_allocation_unknown_and_ends_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cred = _write_colab_cred(root)
+            ledger = CuLedger(root / 'cu_ledger.json')
+
+            llm_rt = LlmRuntime(
+                lambda: {'colab_credentials_file': str(cred), 'mode': 'temporary'},
+                lambda ev, payload: None,
+                cu_ledger=ledger,
+                scope='llm',
+                data_dir=root,
+            )
+
+            async def fake_tun(method, path, params=None, headers=None, account_id=None):
+                if path == '/tun/m/ccu-info':
+                    return {
+                        'currentBalance': 3500.0,
+                        'consumptionRateHourly': 0.0,
+                        'assignmentsCount': 0,
+                        'eligibleGpus': ['L4'],
+                    }
+                if path == '/tun/m/assignments':
+                    return []
+                if path == '/tun/m/assign':
+                    if method == 'GET':
+                        return {'token': 'assign-tok'}
+                    raise TunnelRequestError(
+                        'Colab 隧道暂不可用或无空闲算力（HTTP 503）',
+                        status_code=503,
+                        kind='capacity',
+                    )
+                return {}
+
+            llm_rt._tun = fake_tun
+            with self.assertRaises(TunnelRequestError):
+                await llm_rt.start({'gpu': 'L4', 'mode': 'temporary', 'auto_retry': False})
+
+            self.assertEqual(llm_rt.handle['state'], 'error')
+            self.assertTrue(llm_rt.handle.get('error'))
+            self.assertFalse(ledger.scope_metrics('llm')['active'])
+
+
+class OpenAiRoutesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_api_routes_auth_offline_streaming_and_account_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cred = _write_colab_cred(root, 'colab-account4.json')
+            db = main.Database(root / 'studio.sqlite3')
+            db.save('settings', {
+                'id': 'main',
+                'password_hash': main.password_hash('pw-test'),
+                'active_colab_account': 'account4',
+                'colab_accounts': [{'id': 'account4', 'label': '账号4'}],
+            })
+            auth_obj = main.Auth(db)
+            api_key = auth_obj.key('test-llm')['key']
+            ledger = CuLedger(root / 'cu_ledger.json')
+
+            rt = Runtime(lambda: db.get('settings', 'main'), cu_ledger=ledger, scope='image')
+            rt.path = root / 'runtime.json'
+            llm_rt = LlmRuntime(lambda: db.get('settings', 'main'), cu_ledger=ledger, scope='llm', data_dir=root)
+
+            async def fake_proxy_http(method, path, *, payload=None, query=None, headers=None, timeout=300.0):
+                if path == '/v1/models':
+                    return 200, {'content-type': 'application/json'}, json.dumps({
+                        'object': 'list',
+                        'data': [{'id': 'qwen3.8-27b-uncensored', 'object': 'model', 'owned_by': 'llama.cpp'}],
+                    }).encode()
+                return 200, {'content-type': 'application/json'}, json.dumps({
+                    'id': 'chatcmpl-1',
+                    'object': 'chat.completion',
+                    'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': '测试回复'}}],
+                }).encode()
+
+            async def fake_open_stream(method, path, *, payload=None, headers=None, timeout=600.0):
+                async def _gen():
+                    yield b'data: {"choices":[{"delta":{"content":"hello "}}]}\n\n'
+                    yield b'data: {"choices":[{"delta":{"content":"world"}}]}\n\n'
+                    yield b'data: [DONE]\n\n'
+                return 200, 'text/event-stream', _gen()
+
+            llm_rt.proxy_http = fake_proxy_http
+            llm_rt.open_stream = fake_open_stream
+
+            with (
+                patch.object(main, 'db', db),
+                patch.object(main, 'auth', auth_obj),
+                patch.object(main, 'runtime', rt),
+                patch.object(main, 'llm_runtime', llm_rt),
+                patch.object(main, 'cu_ledger', ledger),
+                patch.object(main, 'oauth_flows', None),
+            ):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url='http://test') as client:
+                    # Unauthenticated rejected
+                    r_unauth = await client.post('/api/llm/v1/chat/completions', json={'messages': []})
+                    self.assertEqual(r_unauth.status_code, 401)
+
+                    headers = {'Authorization': f'Bearer {api_key}'}
+                    # Presets & offline 503
+                    r_pre = await client.get('/api/llm/presets', headers=headers)
+                    self.assertEqual(r_pre.status_code, 200)
+                    self.assertEqual(r_pre.json()['default_config']['gpu'], 'L4')
+
+                    r_off = await client.post('/api/llm/v1/chat/completions', headers=headers, json={'messages': [{'role': 'user', 'content': 'hi'}]})
+                    self.assertEqual(r_off.status_code, 503)
+                    self.assertEqual(r_off.json()['error']['code'], 'llm_not_ready')
+
+                    # Config update masks hf_token
+                    r_cfg = await client.patch('/api/llm/config', headers=headers, json={'hf_token': 'hf_secret_123', 'ctx_size': 16384})
+                    self.assertEqual(r_cfg.status_code, 200)
+                    self.assertTrue(r_cfg.json()['config']['has_hf_token'])
+                    self.assertNotIn('hf_token', r_cfg.json()['config'])
+
+                    # Mark ready and test account deletion guard + models + non-stream + stream
+                    llm_rt.handle = {'state': 'ready', 'endpoint': 'ep-llm', 'colab_account': 'account4', 'model_alias': 'qwen3.8-27b-uncensored'}
+                    llm_rt._status_checked = 1e12
+                    r_del = await client.delete('/api/oauth/colab/accounts/account4', headers=headers)
+                    self.assertEqual(r_del.status_code, 409)
+
+                    r_mod = await client.get('/v1/models', headers=headers)
+                    self.assertEqual(r_mod.status_code, 200)
+                    self.assertIn('qwen3.8-27b-uncensored', [m['id'] for m in r_mod.json()['data']])
+
+                    r_chat = await client.post('/v1/chat/completions', headers=headers, json={'model': 'qwen3.8-27b-uncensored', 'messages': [{'role': 'user', 'content': 'hi'}]})
+                    self.assertEqual(r_chat.status_code, 200)
+                    self.assertEqual(r_chat.json()['choices'][0]['message']['content'], '测试回复')
+
+                    r_stream = await client.post('/api/llm/v1/chat/completions', headers=headers, json={'model': 'qwen3.8-27b-uncensored', 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': True})
+                    self.assertEqual(r_stream.status_code, 200)
+                    self.assertIn('text/event-stream', r_stream.headers['content-type'])
+                    self.assertIn('hello ', r_stream.text)
+                    self.assertIn('[DONE]', r_stream.text)
+
+                    r_cu = await client.get('/api/cu/summary', headers=headers)
+                    self.assertEqual(r_cu.status_code, 200)
+                    self.assertIn('image', r_cu.json()['scopes'])
+                    self.assertIn('llm', r_cu.json()['scopes'])
+
+
+if __name__ == '__main__':
+    unittest.main()

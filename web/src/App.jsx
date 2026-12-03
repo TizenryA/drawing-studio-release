@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Cpu, PenLine, Boxes, Images, Settings, Check, LogIn } from 'lucide-react';
+import { Cpu, PenLine, Boxes, Images, Settings, Check, LogIn, Sparkles } from 'lucide-react';
 import { api, list, post, resetDemo } from './api';
 import { IconButton, ErrorBox, Status, isTaskActive } from './ui';
 import Machine from './pages/Machine';
+import LlmStudio from './pages/LlmStudio';
 import { videoPayload } from './h3Video';
 import { workflowParams, formatCu, normalizeTasksResponse, upsertTaskList } from './taskData';
 import Draw, { defaultParams } from './pages/Draw';
@@ -14,6 +15,7 @@ import { Button } from './ui';
 
 const pages = [
   ['draw', '绘图', PenLine],
+  ['llm', '大模型', Sparkles],
   ['tasks', '任务', Cpu],
   ['models', '模型', Boxes],
   ['gallery', '图库', Images],
@@ -51,6 +53,9 @@ export default function App() {
   const [page, setPage] = useState('draw');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [runtime, setRuntime] = useState(null);
+  const [llmRuntime, setLlmRuntime] = useState(null);
+  const [llmPresets, setLlmPresets] = useState(null);
+  const [cuSummary, setCuSummary] = useState(null);
   const [settings, setSettings] = useState({});
   const [models, setModels] = useState([]);
   const [tasks, setTasks] = useState([]);
@@ -74,6 +79,8 @@ export default function App() {
   useEffect(() => { tasksRef.current = tasks; }, [tasks]);
   const modelsRef = useRef(models);
   useEffect(() => { modelsRef.current = models; }, [models]);
+  const llmRuntimeRef = useRef(llmRuntime);
+  useEffect(() => { llmRuntimeRef.current = llmRuntime; }, [llmRuntime]);
 
   const requests = useRef({});
   const inflight = useRef({});
@@ -95,9 +102,18 @@ export default function App() {
     } catch {}
   }, []);
 
-  const refresh = useCallback(async (keys = ['runtime', 'settings', 'models', 'tasks', 'presets', 'workflows']) => {
+  const refresh = useCallback(async (keys = ['runtime', 'llm_runtime', 'llm_presets', 'cu_summary', 'settings', 'models', 'tasks', 'presets', 'workflows']) => {
+    const urlMap = {
+      llm_runtime: '/api/llm/runtime',
+      llm_presets: '/api/llm/presets',
+      cu_summary: '/api/cu/summary',
+      tasks: '/api/tasks?page=1&limit=30&paginated=true&include_active=true',
+    };
     const setters = {
       runtime: setRuntime,
+      llm_runtime: setLlmRuntime,
+      llm_presets: setLlmPresets,
+      cu_summary: setCuSummary,
       settings: setSettings,
       models: v => setModels(list(v)),
       presets: v => setPresets(list(v)),
@@ -109,9 +125,7 @@ export default function App() {
         const pending = (async () => {
           const sequence = (requests.current[key] = (requests.current[key] || 0) + 1);
           try {
-            const url = key === 'tasks'
-              ? '/api/tasks?page=1&limit=30&paginated=true&include_active=true'
-              : `/api/${key}`;
+            const url = urlMap[key] || `/api/${key}`;
             const value = await api(url);
             if (requests.current[key] !== sequence) return;
             if (key === 'tasks') {
@@ -166,11 +180,12 @@ export default function App() {
     let timerId = null;
     const poll = () => {
       if (document.visibilityState === 'visible') {
-        refresh(['runtime', 'tasks', 'models']);
+        refresh(['runtime', 'llm_runtime', 'tasks', 'models']);
       }
       const hasActiveTask = tasksRef.current?.some(t => ['queued', 'running'].includes(t.status));
       const hasActiveSync = modelsRef.current?.some(m => ['queued_sync', 'downloading', 'verifying'].includes(m.status));
-      const activeNow = hasActiveTask || hasActiveSync;
+      const hasActiveLlm = ['allocating', 'waiting_for_capacity', 'bootstrapping', 'downloading_binary', 'downloading_model', 'starting_llm', 'stopping'].includes(llmRuntimeRef.current?.state);
+      const activeNow = hasActiveTask || hasActiveSync || hasActiveLlm;
       const delay = sseConnectedRef.current ? (activeNow ? 3000 : 10000) : (activeNow ? 1500 : 5000);
       timerId = setTimeout(poll, delay);
     };
@@ -232,6 +247,8 @@ export default function App() {
         window.dispatchEvent(new CustomEvent('studio:task-event', { detail: data }));
       } else if (event === 'runtime' && data && typeof data === 'object') {
         setRuntime(old => (old ? { ...old, ...data } : data));
+      } else if (event === 'llm_runtime' && data && typeof data === 'object') {
+        setLlmRuntime(old => (old ? { ...old, ...data } : data));
       } else if (event === 'models' && data) {
         if (Array.isArray(data)) {
           setModels(data);
@@ -472,8 +489,8 @@ export default function App() {
   };
 
   const activeCount = tasks.filter(isTaskActive).length;
-  const cuBalance = runtime?.quota?.balance;
-  const cuRate = runtime?.quota?.consumption_rate;
+  const cuBalance = runtime?.quota?.balance ?? llmRuntime?.quota?.balance;
+  const cuRate = runtime?.quota?.consumption_rate ?? llmRuntime?.quota?.consumption_rate;
 
   return (
     <div className="app">
@@ -511,6 +528,15 @@ export default function App() {
           </div>
 
           <div className="title-right">
+            <button
+              className={`gpu-entry llm-entry ${page === 'llm' ? 'active' : ''}`}
+              aria-label="大模型 L4 运行时管理"
+              onClick={() => navigate('llm')}
+            >
+              <Sparkles size={14} />
+              <span>{llmRuntime?.gpu || llmRuntime?.config?.gpu || 'L4'}</span>
+              <Status state={llmRuntime?.state || 'off'} />
+            </button>
             <button className={`gpu-entry ${page === 'machine' ? 'active' : ''}`} aria-label="GPU 机器与额度管理" onClick={() => navigate('machine')}>
               <Cpu size={15} />
               <span>{runtime?.gpu || 'GPU'}</span>
@@ -528,6 +554,19 @@ export default function App() {
 
         <ErrorBox error={errors.runtime} retry={() => refresh(['runtime'])} />
         <div hidden={page !== 'machine'}><Machine {...common} openSettings={() => setSettingsOpen(true)} /></div>
+        <div hidden={page !== 'llm'}>
+          <LlmStudio
+            llmRuntime={llmRuntime}
+            llmError={errors.llm_runtime}
+            llmPresets={llmPresets}
+            cuSummary={cuSummary}
+            settings={settings}
+            runtime={runtime}
+            refresh={refresh}
+            setNotice={setNotice}
+            openSettings={() => setSettingsOpen(true)}
+          />
+        </div>
         <div hidden={page !== 'tasks'}><Tasks {...common} active={page === 'tasks'} error={errors.tasks} /></div>
         <div hidden={page !== 'draw'}><Draw {...common} params={params} setParams={setParams} errors={errors} /></div>
         <div hidden={page !== 'models'}><Models {...common} onUse={useModel} error={errors.models} /></div>

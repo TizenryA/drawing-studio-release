@@ -17,8 +17,10 @@ if 'DRAWING_DATA' not in os.environ:
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ANDROID_PY_DIR = REPO_ROOT / 'android' / 'app' / 'src' / 'main' / 'python'
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 if str(ANDROID_PY_DIR) not in sys.path:
-    sys.path.insert(0, str(ANDROID_PY_DIR))
+    sys.path.append(str(ANDROID_PY_DIR))
 
 from .gallery import Gallery  # noqa: E402
 import android_server  # noqa: E402
@@ -93,7 +95,7 @@ class AndroidEmbeddedTests(unittest.TestCase):
             runner = f"""
 import sys, threading, time, urllib.request, json, httpx
 sys.path.insert(0, {str(REPO_ROOT)!r})
-sys.path.insert(0, {str(ANDROID_PY_DIR)!r})
+sys.path.append({str(ANDROID_PY_DIR)!r})
 import android_server
 
 errs = []
@@ -118,7 +120,7 @@ else:
     raise AssertionError('Embedded server did not become ready: ' + str(errs) + ' / ' + android_server.get_last_error())
 
 health = httpx.get(base + '/api/health', timeout=2.0).json()
-assert health == {{'ok': True, 'version': '1.0.46'}}, health
+assert health == {{'ok': True, 'version': '1.0.47'}}, health
 
 idx = httpx.get(base + '/', timeout=2.0)
 assert idx.status_code == 200 and 'Embedded' in idx.text, idx.status_code

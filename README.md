@@ -1,4 +1,4 @@
-# Drawing Studio (`v1.0.46`)
+# Drawing Studio (`v1.0.47`)
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
 [![Live Preview](https://img.shields.io/badge/Demo-%E5%9C%A8%E7%BA%BF%E5%89%8D%E7%AB%AF%E9%A2%84%E8%A7%88-0ea5e9.svg)](https://tizenrya.github.io/drawing-studio-release/)
@@ -97,9 +97,12 @@
   - 通过原子占位锁防止快速连点或并发请求同时申请两台 GPU；支持在 **设置 → 账号授权** 按需新增/删除多个 Colab 算力账号槽位（如备用 Colab Pro 号），关机状态下可在机器页或设置页自由切换，运行中自动锁定防串号。
   - **原生自动排队抢卡与防降级策略**：机器页支持「仅抢指定卡（严格不降级）」与「自动轮询候选卡 + 最低显存安全下限（`G4 96GB / H100 80GB / A100 40GB / L4 24GB / T4 16GB`）」，按需开启「无空闲卡时自动排队抢卡」（默认关闭）。遇到机房暂无空闲（`NO_RUNTIMES / 503`）时先向 Colab `/tun/m/assignments` 核对已有实例再按间隔探测，遇到配额耗尽或授权过期立即停止，排队中可随时一键「停止抢卡」秒级中断。
   - 若开机或释放遭遇超时/网络抖动，进入 `allocation_unknown` 待协调状态并保留句柄，避免盲目重开造成多余扣费；实时统计本次运行时长、剩余 CU 余额与小时消耗速率，并在实例被 Colab 回收或断连时自动冻结运行计时与显存指标。
-- **模型管理与 2 路并发断点续传**：
-  - 支持扫描 Drive `DrawingStudio/models/` 下 13 个标准分类目录，在网页端维护模型家族、封面、标签、触发词、推荐权重与默认参数。
-  - 推理前根据 ComfyUI `/object_info` 精确核查所需文件是否已在 GPU 就绪，只对缺失权重发起 Drive 直连下载；使用 **2 路并发信号量**、`.part` 断点续传与 MD5/大小校验，支持在界面随时取消排队或下载中的任务（保留 `.part` 供下次续传）。
+- **模型管理与多线程并发续传**：
+  - 支持扫描 Drive `DrawingStudio/models/` 下 13 个标准分类目录（首次扫描若根目录或 `models/` 缺失会自动创建完整目录结构），在网页端维护模型家族、封面、标签、触发词、推荐权重与默认参数；运行未入库模型的工作流时直接清晰提示缺少的具体模型与对应目录，不写入空白幽灵模型卡。
+  - 推理前根据 ComfyUI `/object_info` 精确核查所需文件是否已在 GPU 就绪，只对缺失权重发起 Drive 直连下载；使用 **2 路模型并发信号量** + **单模型最高 6 路并发 HTTP `Range` 分段断点续传** + **30s 控制通道瞬态超时自动重试** 与 MD5/大小校验，支持在绘图页底部实时条盯进度、随时取消并保留 `.part`（失败/取消卡片同样保留已同步字节与百分比供自动续传），并在关机/重启/切换实例时自动清理残留 `ready` 状态。
+- **LLM Studio 独立大模型工作台与分账 CU 核算（`v1.0.47` 新增）**：
+  - 可用独立 Colab GPU（默认推荐 `L4` 运行量化模型，如 `Qwen3.8-27B` / 自定义 GGUF 仓库）一键拉起 `llama-server`，提供网页对话台、Think 思考折叠与完整 OpenAI 兼容接口（`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/api/llm/v1/*`）。
+  - 生图实例与大模型实例相互隔离端点防误杀，并通过 `CuLedger`（`/api/cu/summary`）拆分记录两边的实时小时消耗、累计 CU 与历史会话明细。
 - **双端口调度与队列恢复**：
   - 支持在设置中将 Colab ComfyUI 并发 Worker 设为 `1` 或 `2`（监听 `8188 / 8189`）：轻型生图任务可在双端口并行执行，而视频生成或显存清理型重任务（如 SeedVR2）自动串行独占执行，避免爆显存。
   - 服务重启后自动恢复队列、接管已派发 ComfyUI 的 `prompt_id` 不重复扣算力；实时记录每个任务的排队、准备/同步模型、推理、上传归档耗时拆解。
@@ -143,9 +146,25 @@ docker compose up -d --build
 
 默认监听宿主 `127.0.0.1:8790`（详见 [compose.yaml](./compose.yaml)）。首次启动若未设置环境变量 `DRAWING_PASSWORD`，系统会随机生成管理员密码并写入 `data/admin-password`（权限 `0600`），登录后可在右上角 **设置 → 管理员密码** 修改。
 
+### 1.1 Windows 本地一键启动（免 Docker）
+
+仓库内置 Windows 启动脚本，自动创建 `.venv`、安装 `requirements.txt` 并拉起本地控制台与浏览器：
+
+```powershell
+# 直接双击运行，或在终端执行：
+ops\start-windows.bat
+
+# 若访问 Google OAuth / Drive 需要代理，或指定端口：
+powershell -ExecutionPolicy Bypass -File ops\start-windows.ps1 -Port 7860 -Proxy http://127.0.0.1:7890
+```
+
+> 首次运行会在 `data\admin-password` 生成初始密码（终端也会提示）。若使用视频功能建议预先安装 FFmpeg：`winget install Gyan.FFmpeg`。运行全量后端单元测试可直接执行 `python -m unittest discover -s backend -t . -p "test_*.py"`。
+
 ### 2. 配置 Colab 与 Google Drive 独立授权（支持界面内向导）
 
-不再需要手动在服务器拼接 JSON，登录前端工作台后打开右上角 **设置 → 账号授权（Google Colab / Google Drive）** 即可直接完成两个独立 Google 账号的绑定：
+不再需要手动在服务器拼接 JSON，详细从零到跑通的步骤、Google Cloud Console 直跳链接与避坑（包括 External 测试模式下添加 **Test users** 避免 `403 access_denied`）见：👉 **[docs/OAUTH_SETUP.md · GCP OAuth 手把手配置指南](./docs/OAUTH_SETUP.md)**。
+
+登录前端工作台后打开右上角 **设置 → 账号授权（Google Colab / Google Drive）** 即可直接完成两个独立 Google 账号的绑定：
 
 - **手动复制授权码（PKCE，无需公网回调域名）**：支持直接导入 GCP `client_secret_*.json` 或填写 `Client ID`，生成带 `S256` PKCE 的授权链接；在浏览器完成 Google 登录授权后，把跳转后的完整地址（即使浏览器提示 `127.0.0.1` 无法打开也正常）粘贴回第 2 步即可换取并原子保存 `0600` 凭据。
 - **同源弹窗回调（Web）**：配合 HTTPS 反向代理使用时，复制页面展示的 `/api/oauth/{colab|drive}/callback` 回调地址添加到 GCP 客户端白名单，即可点击 **弹窗打开 Google 授权** 自动完成回传。
@@ -182,14 +201,14 @@ python3 ops/import_workflows.py
 
 ### 5. Android 手机端部署（一体化独立 APK / Termux 一键脚本 / PWA）
 
-- **方案 A · 一体化全栈 Android APK（`drawing-studio-1.0.46-android.apk`，推荐，开箱即用免 Termux）**：
+- **方案 A · 一体化全栈 Android APK（`drawing-studio-1.0.47-android.apk`，推荐，开箱即用免 Termux）**：
   - 安装打开即可在手机本地运行完整的 Python 3.12 + FastAPI + SQLite 控制面与 React 前端，并内置全部 **30 个预置公开工作流**，登录页支持 **一键填入本机初始密码**。
   - 原生集成 Android 前台保活服务（`StudioServerService`）、`MediaStore.Downloads/DrawingStudio/` 原图与批量 ZIP 下载、`MediaMetadataRetriever` 视频封面与抽帧、系统浏览器 Google OAuth 跳转，以及「切换运行模式 / 服务器」（可随时改为连接远程 Termux / Docker / VPS）。工程源码见 [android/](./android/README.md)。
 - **方案 B · Termux 一行命令一键运行（免 Rust 秒装依赖）**：
   ```bash
   curl -fsSL https://raw.githubusercontent.com/TizenryA/drawing-studio-release/main/ops/termux-oneclick.sh | bash
   ```
-  或下载 Release 中的 `drawing-studio-1.0.46-android-termux.zip` 解压后，直接执行根目录的 `bash run-termux.sh`（内含详细说明文件 `TERMUX-使用说明.txt`），同样支持 `--lan` 局域网共享与 Termux:Widget 桌面图标，完整排障见 [ops/README-TERMUX.md](./ops/README-TERMUX.md)。
+  或下载 Release 中的 `drawing-studio-1.0.47-android-termux.zip` 解压后，直接执行根目录的 `bash run-termux.sh`（内含详细说明文件 `TERMUX-使用说明.txt`），同样支持 `--lan` 局域网共享与 Termux:Widget 桌面图标，完整排障见 [ops/README-TERMUX.md](./ops/README-TERMUX.md)。
 - **方案 C · PWA 添加到主屏幕**：浏览器访问任意部署实例均提供 `manifest.webmanifest` 与桌面图标，支持 Chrome / Safari 一键 **添加到主屏幕** 独立窗口运行。
 
 ---

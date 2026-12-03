@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json as jsonlib
 import inspect
+import logging
 import mimetypes
 import os
 import time
@@ -15,9 +16,14 @@ from urllib.parse import urlencode, urlsplit
 from .runtime import AdapterError
 from .drive import file_id, KINDS
 
+log = logging.getLogger(__name__)
 PREFIX = 'DRAWING_RESULT:'
 COMFY = '/content/DrawingStudio/ComfyUI'
 ALLOWED_PORTS = (8188, 8189, 8190, 8191)
+
+
+class SyncPollTimeoutError(AdapterError):
+    pass
 
 # Runs in the authenticated kernel. No HTTP port or public tunnel is opened.
 HTTP_CODE = '''
@@ -96,14 +102,14 @@ def run(_d, entry):
     def check():
         if entry['cancel'].is_set():
             raise DownloadCancelled('模型同步已取消，保留.part供重试')
-        if time.monotonic() - entry['lease'] > 300:
+        if time.monotonic() - entry['lease'] > 420:
             raise DownloadCancelled('模型同步控制连接中断，保留.part供重试')
     def update(**values):
         with entry['lock']:
             entry['progress'].update(values)
     try:
         check()
-        import json as _json,requests as _requests,hashlib as _hashlib
+        import concurrent.futures as _cf, hashlib as _hashlib, json as _json, os as _os, requests as _requests, threading as _threading
         from pathlib import Path as _Path
         _p = _Path(_d['path'])
         _p.parent.mkdir(parents=True,exist_ok=True)
@@ -120,47 +126,219 @@ def run(_d, entry):
         _cached = _p.exists() and _marker.exists() and _json.loads(_marker.read_text()) == _fingerprint
         if not _cached:
             _partmeta = _part.with_name(_part.name+'.json')
-            if not _partmeta.exists() or _json.loads(_partmeta.read_text()) != _fingerprint:
-                _part.unlink(missing_ok=True)
-            _partmeta.write_text(_json.dumps(_fingerprint))
-            update(stage='downloading', downloaded_bytes=_part.stat().st_size if _part.exists() else 0)
-            for _attempt in range(4):
-                check()
-                _offset = _part.stat().st_size if _part.exists() else 0
-                if _d.get('size') and _offset == int(_d['size']):
-                    break
-                _headers = {'Authorization':'Bearer '+_d['token']}
-                if _offset: _headers['Range'] = 'bytes='+str(_offset)+'-'
+            _base_url = _d.get('download_url') or ('https://www.googleapis.com/drive/v3/files/'+str(_d['file_id']))
+            _req_params = {} if _d.get('download_url') else {'alt':'media','supportsAllDrives':'true'}
+            _total_size = int(_d.get('size') or 0)
+            _concurrency = max(1, min(8, int(_d.get('concurrency') or 6)))
+            _min_parallel = max(1024, int(_d.get('min_parallel_bytes') or (32*1024*1024)))
+            _custom_seg = _d.get('segment_bytes')
+            _meta_obj = None
+            if _partmeta.exists():
                 try:
-                    with _requests.get('https://www.googleapis.com/drive/v3/files/'+_d['file_id'], params={'alt':'media','supportsAllDrives':'true'}, headers=_headers,stream=True,timeout=(30,180)) as _r:
-                        if _r.status_code not in (200,206):
-                            raise RuntimeError('Drive模型下载HTTP '+str(_r.status_code))
-                        if _r.status_code == 206 and not _r.headers.get('content-range','').startswith('bytes '+str(_offset)+'-'):
-                            raise RuntimeError('Drive模型断点偏移不符')
-                        check()
-                        if not _d.get('size'):
+                    _meta_obj = _json.loads(_partmeta.read_text())
+                except Exception:
+                    _meta_obj = None
+            _segmented_done = False
+            if _total_size >= _min_parallel and _concurrency > 1:
+                if _custom_seg:
+                    _seg_size = max(1024, int(_custom_seg))
+                else:
+                    _seg_size = min(32*1024*1024, max(4*1024*1024, (_total_size + _concurrency*4 - 1) // (_concurrency*4)))
+                _completed = set()
+                if (isinstance(_meta_obj, dict) and _meta_obj.get('version') == 2
+                        and _meta_obj.get('fingerprint') == _fingerprint
+                        and _meta_obj.get('mode') == 'segmented'
+                        and int(_meta_obj.get('total_size') or 0) == _total_size
+                        and int(_meta_obj.get('segment_size') or 0) > 0
+                        and _part.exists() and _part.stat().st_size == _total_size):
+                    _seg_size = int(_meta_obj['segment_size'])
+                    _completed = set(int(_i) for _i in (_meta_obj.get('completed') or []))
+                elif _meta_obj == _fingerprint and _part.exists():
+                    _legacy_sz = _part.stat().st_size
+                    if 0 < _legacy_sz <= _total_size:
+                        _completed = set(range(min((_total_size + _seg_size - 1) // _seg_size, _legacy_sz // _seg_size)))
+                else:
+                    _part.unlink(missing_ok=True)
+                _segments = [(_idx, _idx*_seg_size, min(_total_size, (_idx+1)*_seg_size)-1) for _idx in range((_total_size + _seg_size - 1)//_seg_size)]
+                _completed = {_i for _i in _completed if 0 <= _i < len(_segments)}
+                if _part.exists():
+                    with _part.open('r+b') as _pf:
+                        _pf.truncate(_total_size)
+                else:
+                    with _part.open('wb') as _pf:
+                        _pf.truncate(_total_size)
+                _state_lock = _threading.Lock()
+                _meta_lock = _threading.Lock()
+                _write_lock = _threading.Lock()
+                _in_flight = {}
+                _completed_bytes = [sum(_segments[_i][2] - _segments[_i][1] + 1 for _i in _completed)]
+                _fallback_single = _threading.Event()
+                _abort_err = [None]
+                def _save_meta():
+                    with _meta_lock:
+                        with _state_lock:
+                            _done_ids = sorted(_completed)
+                        _tmp_meta = _partmeta.with_name(_partmeta.name+'.tmp')
+                        _tmp_meta.write_text(_json.dumps({
+                            'version': 2, 'fingerprint': _fingerprint, 'mode': 'segmented',
+                            'segment_size': _seg_size, 'total_size': _total_size, 'completed': _done_ids
+                        }))
+                        _tmp_meta.replace(_partmeta)
+                _save_meta()
+                update(stage='downloading', downloaded_bytes=_completed_bytes[0], total_bytes=_total_size)
+                _pending = [_s for _s in _segments if _s[0] not in _completed]
+                if _pending:
+                    _use_pwrite = hasattr(_os, 'pwrite')
+                    _fd = _os.open(str(_part), _os.O_RDWR) if _use_pwrite else None
+                    _wf = None if _use_pwrite else _part.open('r+b')
+                    def _write_at(_pos, _data):
+                        if _use_pwrite:
+                            _view = memoryview(_data)
+                            _written = 0
+                            while _written < len(_view):
+                                _n = _os.pwrite(_fd, _view[_written:], _pos + _written)
+                                if _n <= 0:
+                                    raise RuntimeError('写入模型分段失败')
+                                _written += _n
+                        else:
+                            with _write_lock:
+                                _wf.seek(_pos)
+                                _wf.write(_data)
+                    def _fetch_seg(_seg):
+                        _idx, _seg_start, _seg_end = _seg
+                        _expected = _seg_end - _seg_start + 1
+                        _pos = _seg_start
+                        for _att in range(4):
+                            check()
+                            if _fallback_single.is_set() or _abort_err[0] is not None:
+                                return
+                            _hdrs = {'Authorization': 'Bearer '+_d['token'], 'Range': 'bytes='+str(_pos)+'-'+str(_seg_end)}
                             try:
-                                total = int(_r.headers.get('content-range','').rsplit('/',1)[-1]) if _r.status_code == 206 else int(_r.headers.get('content-length') or 0)
-                                update(total_bytes=total)
-                            except ValueError:
-                                pass
-                        with _part.open('ab' if _r.status_code==206 and _offset else 'wb') as _f:
-                            update(downloaded_bytes=_part.stat().st_size)
-                            for _chunk in _r.iter_content(8*1024*1024):
+                                with _requests.get(_base_url, params=_req_params, headers=_hdrs, stream=True, timeout=(30,180)) as _r:
+                                    if _r.status_code == 200:
+                                        _fallback_single.set()
+                                        return
+                                    if _r.status_code in (429, 500, 502, 503, 504):
+                                        raise _requests.RequestException('Drive HTTP '+str(_r.status_code))
+                                    if _r.status_code != 206:
+                                        raise RuntimeError('Drive模型分段下载HTTP '+str(_r.status_code))
+                                    if not _r.headers.get('content-range','').startswith('bytes '+str(_pos)+'-'):
+                                        raise RuntimeError('Drive模型分段偏移不符')
+                                    for _chunk in _r.iter_content(2*1024*1024):
+                                        if not _chunk:
+                                            continue
+                                        check()
+                                        if _fallback_single.is_set() or _abort_err[0] is not None:
+                                            return
+                                        _remain = (_seg_end + 1) - _pos
+                                        if _remain <= 0:
+                                            break
+                                        if len(_chunk) > _remain:
+                                            _chunk = _chunk[:_remain]
+                                        _write_at(_pos, _chunk)
+                                        _pos += len(_chunk)
+                                        with _state_lock:
+                                            _in_flight[_idx] = _pos - _seg_start
+                                            _cur_bytes = _completed_bytes[0] + sum(_in_flight.values())
+                                        update(downloaded_bytes=_cur_bytes)
+                                if _pos - _seg_start >= _expected:
+                                    with _state_lock:
+                                        _in_flight.pop(_idx, None)
+                                        _completed.add(_idx)
+                                        _completed_bytes[0] += _expected
+                                        _cur_bytes = _completed_bytes[0] + sum(_in_flight.values())
+                                    update(downloaded_bytes=_cur_bytes)
+                                    _save_meta()
+                                    return
+                            except _requests.RequestException:
                                 check()
-                                _f.write(_chunk)
-                                _f.flush()
-                                update(downloaded_bytes=_part.stat().st_size)
-                    if not _d.get('size') or _part.stat().st_size == int(_d['size']): break
-                except _requests.RequestException:
+                                if _att == 3:
+                                    raise RuntimeError('Drive模型分段下载中断，保留.part供重试')
+                                time.sleep(0.5 * (_att + 1))
+                            finally:
+                                _hdrs.clear()
+                        if _pos - _seg_start < _expected and not _fallback_single.is_set():
+                            raise RuntimeError('Drive模型分段长度不足，保留.part供重试')
+                    try:
+                        with _cf.ThreadPoolExecutor(max_workers=min(_concurrency, len(_pending)), thread_name_prefix='ds-seg') as _pool:
+                            _futs = [_pool.submit(_fetch_seg, _s) for _s in _pending]
+                            for _fut in _cf.as_completed(_futs):
+                                try:
+                                    _fut.result()
+                                except Exception as _exc:
+                                    if _abort_err[0] is None:
+                                        _abort_err[0] = _exc
+                                    for _rem in _futs:
+                                        _rem.cancel()
+                                    raise
+                    finally:
+                        try:
+                            _save_meta()
+                        except Exception:
+                            pass
+                        if _fd is not None:
+                            _os.close(_fd)
+                        if _wf is not None:
+                            _wf.close()
+                    if _fallback_single.is_set():
+                        _part.unlink(missing_ok=True)
+                        _partmeta.write_text(_json.dumps(_fingerprint))
+                    else:
+                        _segmented_done = True
+                else:
+                    _segmented_done = True
+            if not _segmented_done:
+                _legacy_valid = (_meta_obj == _fingerprint)
+                if not _legacy_valid:
+                    _part.unlink(missing_ok=True)
+                _partmeta.write_text(_json.dumps(_fingerprint))
+                _written = _part.stat().st_size if _part.exists() else 0
+                update(stage='downloading', downloaded_bytes=_written)
+                for _attempt in range(4):
                     check()
-                    if _attempt==3: raise RuntimeError('Drive模型下载中断，保留part')
-            if _d.get('size') and _part.stat().st_size != int(_d['size']):
+                    _offset = _part.stat().st_size if _part.exists() else 0
+                    if _total_size and _offset == _total_size:
+                        break
+                    _headers = {'Authorization':'Bearer '+_d['token']}
+                    if _offset: _headers['Range'] = 'bytes='+str(_offset)+'-'
+                    try:
+                        with _requests.get(_base_url, params=_req_params, headers=_headers, stream=True, timeout=(30,180)) as _r:
+                            if _r.status_code in (429, 500, 502, 503, 504):
+                                raise _requests.RequestException('Drive HTTP '+str(_r.status_code))
+                            if _r.status_code not in (200,206):
+                                raise RuntimeError('Drive模型下载HTTP '+str(_r.status_code))
+                            if _r.status_code == 206 and not _r.headers.get('content-range','').startswith('bytes '+str(_offset)+'-'):
+                                raise RuntimeError('Drive模型断点偏移不符')
+                            check()
+                            if not _total_size:
+                                try:
+                                    total = int(_r.headers.get('content-range','').rsplit('/',1)[-1]) if _r.status_code == 206 else int(_r.headers.get('content-length') or 0)
+                                    update(total_bytes=total)
+                                except ValueError:
+                                    pass
+                            _mode = 'ab' if _r.status_code==206 and _offset else 'wb'
+                            _written = _offset if _mode == 'ab' else 0
+                            with _part.open(_mode) as _f:
+                                update(downloaded_bytes=_written)
+                                for _chunk in _r.iter_content(4*1024*1024):
+                                    if not _chunk:
+                                        continue
+                                    check()
+                                    _f.write(_chunk)
+                                    _written += len(_chunk)
+                                    update(downloaded_bytes=_written)
+                                _f.flush()
+                        if not _total_size or _part.stat().st_size == _total_size: break
+                    except _requests.RequestException:
+                        check()
+                        if _attempt==3: raise RuntimeError('Drive模型下载中断，保留part')
+            if _total_size and _part.stat().st_size != _total_size:
                 raise RuntimeError('Drive模型文件大小不符')
             check()
             update(stage='verifying', downloaded_bytes=_part.stat().st_size)
             if _d.get('md5') and _drawing_md5(_part) != _d['md5']:
                 _part.unlink(missing_ok=True)
+                _partmeta.unlink(missing_ok=True)
                 update(downloaded_bytes=0)
                 raise RuntimeError('Drive模型校验和不符')
             check()
@@ -304,6 +482,8 @@ class Comfy:
         self.sync_locks = {}
         self.execution_sockets = {}
         self.execution_ports = {}
+        self.sync_poll_interval = 2.0
+        self.sync_poll_max_timeouts = 4
 
     async def _run(self, source, payload, timeout=120, *, interrupt_on_timeout=True):
         encoded = base64.b64encode(jsonlib.dumps(payload).encode()).decode()
@@ -549,8 +729,19 @@ class Comfy:
         return ('SEEDVR2' if kind == 'seedvr2' else kind) + '/' + name
 
     async def sync_model(self, row, drive, on_progress=None):
+        if row.get('unindexed'):
+            name = row.get('filename') or row.get('comfy_name') or row.get('name') or row.get('id') or '未知模型'
+            raise AdapterError(f'模型 {name} 尚未在 Google Drive 中找到，请先上传至对应目录并点击「扫描新模型」')
         relative = self.model_path(row)
-        ident = file_id(row.get('drive_file_id') or row.get('file_id') or row.get('id'))
+        raw_fid = row.get('drive_file_id') or row.get('file_id')
+        if not raw_fid:
+            fallback_id = row.get('id')
+            if fallback_id and not any(ch in str(fallback_id) for ch in ('.', '/', '\\')):
+                raw_fid = fallback_id
+            else:
+                name = row.get('filename') or row.get('name') or fallback_id or '未知模型'
+                raise AdapterError(f'模型 {name} 未关联 Google Drive 文件，请先上传至对应目录并点击「扫描新模型」')
+        ident = file_id(raw_fid)
         lock = self.sync_locks.setdefault(relative, asyncio.Lock())
         async with lock:
             meta = await drive.metadata(ident)
@@ -563,12 +754,13 @@ class Comfy:
                         return await self._run(SYNC_CODE, {**payload, 'expires_at': time.time()+timeout},
                                                timeout=timeout, interrupt_on_timeout=False)
                 except TimeoutError:
-                    raise AdapterError('模型同步控制通道超时，未中断内核；远端结果未确认') from None
+                    raise SyncPollTimeoutError('模型同步控制通道超时，未中断内核；远端结果未确认') from None
             try:
                 snapshot = await command({**control, 'action': 'start', 'file_id': ident,
                     'relative': relative, 'size': int(meta.get('size') or 0), 'modified_at': meta.get('modifiedTime'),
                     'md5': meta.get('md5Checksum'), 'token': await drive.access_token()})
                 control['job_id'] = snapshot['job_id']
+                consecutive_poll_timeouts = 0
                 while True:
                     if on_progress:
                         value = on_progress({k: v for k, v in snapshot.items() if k not in {'result', 'job_id'}})
@@ -580,10 +772,25 @@ class Comfy:
                         return result
                     if snapshot['stage'] in {'error', 'cancelled'}:
                         raise AdapterError(snapshot.get('error') or '模型同步未完成，保留.part供重试')
-                    await asyncio.sleep(1)
-                    if self.runtime.handle.get('endpoint') != endpoint:
-                        raise AdapterError('GPU实例已改变，模型同步结果未确认')
-                    snapshot = await command({**control, 'action': 'poll'})
+                    await asyncio.sleep(self.sync_poll_interval)
+                    while True:
+                        if self.runtime.handle.get('endpoint') != endpoint:
+                            raise AdapterError('GPU实例已改变，模型同步结果未确认')
+                        try:
+                            snapshot = await command({**control, 'action': 'poll'})
+                            consecutive_poll_timeouts = 0
+                            break
+                        except SyncPollTimeoutError as exc:
+                            consecutive_poll_timeouts += 1
+                            if self.runtime.handle.get('endpoint') != endpoint:
+                                raise AdapterError('GPU实例已改变，模型同步结果未确认') from None
+                            log.warning(
+                                'Model sync poll timeout %d/%d for %s: %s',
+                                consecutive_poll_timeouts, self.sync_poll_max_timeouts, relative, exc,
+                            )
+                            if consecutive_poll_timeouts >= self.sync_poll_max_timeouts:
+                                raise
+                            await asyncio.sleep(min(5.0, max(0.0, float(self.sync_poll_interval)) * consecutive_poll_timeouts))
             except AdapterError as exc:
                 # Do not replay an ambiguous start/poll or report ready on disconnect.
                 raise AdapterError('模型同步未确认完成，保留已有.part；远端job可能仍在结束，请重试时协调：' + str(exc)) from None

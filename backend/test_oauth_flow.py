@@ -2,6 +2,7 @@
 import hashlib
 import base64
 import json
+import os
 import stat
 import tempfile
 import unittest
@@ -168,10 +169,11 @@ class OAuthFlowManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('code_verifier', token_post[2])
         self.assertEqual(token_post[2]['code'], '4/0A-good-code')
 
-        # Credential persisted with strict 0600 mode.
+        # Credential persisted with strict 0600 mode on POSIX systems.
         self.assertTrue(self.colab_path.is_file())
-        mode = stat.S_IMODE(self.colab_path.stat().st_mode)
-        self.assertEqual(mode, 0o600)
+        if os.name != 'nt':
+            mode = stat.S_IMODE(self.colab_path.stat().st_mode)
+            self.assertEqual(mode, 0o600)
         saved = json.loads(self.colab_path.read_text(encoding='utf-8'))
         self.assertEqual(saved['refresh_token'], '1//0g-secret-refresh')
 

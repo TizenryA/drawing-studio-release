@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef } from 'react';
 import { X, ImageIcon, AlertCircle, ChevronDown } from 'lucide-react';
+import { formatRetainedSyncProgress } from './taskData.js';
 
 export function Button({ children, primary = false, className = '', ...props }) {
   return (
@@ -225,11 +226,14 @@ export const stateNames = {
   waiting_for_capacity: '排队抢卡中',
   allocation_unknown: '确认分配中',
   bootstrapping: '准备环境中',
+  downloading_binary: '准备推理引擎中',
+  downloading_model: '下载模型权重中',
+  starting_llm: '加载模型服务中',
   starting: '启动 ComfyUI 中',
   starting_comfy: '启动 ComfyUI 中',
   syncing: '正在同步模型',
   queued_sync: '排队同步中',
-  ready: 'ComfyUI 服务可用',
+  ready: '服务可用',
   stopping: '正在关闭',
   error: '异常',
   disconnected: '连接中断',
@@ -252,7 +256,7 @@ export const stateNames = {
 
 export function stateTone(state) {
   if (['ready', 'completed', 'cached'].includes(state)) return 'ok';
-  if (['running', 'generating', 'archiving', 'downloading', 'verifying', 'bootstrapping', 'starting', 'starting_comfy', 'syncing'].includes(state)) return 'info';
+  if (['running', 'generating', 'archiving', 'downloading', 'verifying', 'bootstrapping', 'downloading_binary', 'downloading_model', 'starting_llm', 'starting', 'starting_comfy', 'syncing'].includes(state)) return 'info';
   if (['queued', 'queued_sync', 'preparing', 'submitting', 'allocating', 'waiting_for_capacity', 'allocation_unknown', 'stopping'].includes(state)) return 'warn';
   if (['failed', 'error', 'disconnected', 'interrupted'].includes(state)) return 'danger';
   return 'muted';
@@ -319,6 +323,16 @@ export function TaskProgress({ task, model = false }) {
           {percent != null ? ` · ${Math.round(percent)}%` : ''}
         </p>
         {percent != null && <progress aria-label="模型下载进度" value={percent} max="100" />}
+      </>
+    );
+  }
+
+  const retained = formatRetainedSyncProgress(task, model);
+  if (retained) {
+    return (
+      <>
+        <p className="muted small">{retained.summary}</p>
+        {retained.percent != null && <progress className="progress-paused" aria-label="已保留断点进度" value={retained.percent} max="100" />}
       </>
     );
   }

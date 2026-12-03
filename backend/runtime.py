@@ -360,8 +360,21 @@ class OAuth:
 
 
 class Runtime:
-    def __init__(self, settings, emit=lambda *args: None):
+    def __init__(
+        self,
+        settings,
+        emit=lambda *args: None,
+        *,
+        cu_ledger=None,
+        protected_endpoints=None,
+        scope='image',
+        active_runtimes_provider=None,
+    ):
         self.settings, self.emit = settings, emit
+        self.cu_ledger = cu_ledger
+        self.protected_endpoints = protected_endpoints
+        self.scope = scope
+        self.active_runtimes_provider = active_runtimes_provider
         self.oauth = OAuth(settings, 'colab')
         self.path = Path(os.environ.get('DRAWING_DATA', str(ROOT / 'data'))) / 'runtime.json'
         try:
@@ -386,6 +399,24 @@ class Runtime:
         self._min_retry_interval = 15.0
         self._sleep = asyncio.sleep
         self._jitter_fn = random.uniform
+
+    def _protected_endpoint_set(self) -> set[str]:
+        if not self.protected_endpoints:
+            return set()
+        raw = self.protected_endpoints() if callable(self.protected_endpoints) else self.protected_endpoints
+        return {str(ep).strip() for ep in (raw or ()) if ep}
+
+    def _active_runtimes_snapshot(self) -> list[dict]:
+        if callable(self.active_runtimes_provider):
+            return list(self.active_runtimes_provider() or [])
+        ep = self.handle.get('endpoint')
+        return [{
+            'scope': self.scope,
+            'account_id': self._effective_account_id(),
+            'gpu': self.handle.get('actual_gpu') or self.handle.get('gpu'),
+            'endpoint': ep,
+            'active': bool(ep),
+        }]
 
     def _save(self, **patch):
         self.handle.update(patch)
@@ -437,6 +468,8 @@ class Runtime:
     def _mark_disconnected(self, reason):
         disconnected_at = self.handle.get('disconnected_at') or time.time()
         changed = self.handle.get('state') != 'disconnected' or self.handle.get('error') != reason
+        if changed and self.cu_ledger is not None:
+            self.cu_ledger.end_session(self.scope, reason='disconnected', ended_at=disconnected_at)
         self._save(
             state='disconnected',
             error=reason,
@@ -507,6 +540,14 @@ class Runtime:
         if aid == self._effective_account_id():
             self._quota = quota_snapshot
             self._quota_checked = time.monotonic()
+        if self.cu_ledger is not None:
+            self.cu_ledger.record_sample(
+                aid,
+                info.get('currentBalance'),
+                info.get('consumptionRateHourly'),
+                info.get('assignmentsCount'),
+                active_runtimes=self._active_runtimes_snapshot(),
+            )
         return {'gpus': [{'id': str(g).upper(), 'name': str(g).upper(), 'eligible': True}
                          for g in info.get('eligibleGpus', [])],
                 'balance': info.get('currentBalance'), 'consumption_rate': info.get('consumptionRateHourly'),
@@ -670,6 +711,14 @@ class Runtime:
                 baseline_endpoints = {
                     a.get('endpoint') for a in baseline_rows if isinstance(a, dict) and a.get('endpoint')
                 }
+                self._save(baseline_endpoints=sorted(baseline_endpoints))
+                if self.cu_ledger is not None:
+                    self.cu_ledger.start_session(
+                        self.scope,
+                        account_id=aid,
+                        gpu=primary_gpu,
+                        start_balance=available.get('balance'),
+                    )
 
                 assigned = None
                 target_gpu = candidates[0]
@@ -788,6 +837,13 @@ class Runtime:
 
                 self._save(next_retry_at=None, current_target_gpu=target_gpu)
                 self._proxy(assigned)
+                if self.cu_ledger is not None:
+                    self.cu_ledger.bind_endpoint(
+                        self.scope,
+                        assigned['endpoint'],
+                        gpu=target_gpu,
+                        account_id=aid,
+                    )
                 await self._event('bootstrapping', '运行时已分配，安装完整ComfyUI')
                 code = (ROOT / 'colab' / 'bootstrap.py').read_text()
                 config = {'cpu': target_gpu == 'CPU', 'comfy_ref': self.settings().get('comfy_ref', 'master'),
@@ -822,6 +878,11 @@ class Runtime:
             except BaseException as exc:
                 # Retain the owned endpoint so stop() can release after bootstrap failure.
                 state = 'allocation_unknown' if (post_inflight and not self.handle.get('endpoint')) else 'error'
+                if self.cu_ledger is not None and not self.handle.get('endpoint') and not post_inflight:
+                    try:
+                        self.cu_ledger.end_session(self.scope, reason='cancelled' if isinstance(exc, asyncio.CancelledError) else 'failed')
+                    except Exception as ledger_exc:
+                        log.warning('Failed to end image CU session on start failure: %s', ledger_exc)
                 self._save(
                     next_retry_at=None,
                     error='启动被取消' if isinstance(exc, asyncio.CancelledError) else str(exc) if isinstance(exc, AdapterError) else '启动失败，请检查连接与初始化日志',
@@ -832,23 +893,34 @@ class Runtime:
                 self._starting_task = None
 
     async def reset(self):
-        """Force reset runtime state to off after checking active assignments."""
+        """Force reset runtime state to off while protecting external and sibling-runtime instances."""
         async with self.lifecycle_lock:
             try:
                 rows = await self._assignments()
             except Exception:
                 rows = []
-            if rows:
-                for a in rows:
-                    endpoint = a.get('endpoint')
-                    if endpoint:
-                        try:
-                            path = '/tun/m/unassign/' + quote(endpoint, safe='')
-                            c = await self._tun('GET', path)
-                            if c.get('token'):
-                                await self._tun('POST', path, headers={'X-Goog-Colab-Token': c['token']})
-                        except Exception:
-                            pass
+            owned = self.handle.get('endpoint')
+            protected = self._protected_endpoint_set()
+            baseline = set(self.handle.get('baseline_endpoints') or [])
+            targets = []
+            if owned:
+                if owned not in protected and any(a.get('endpoint') == owned for a in rows):
+                    targets = [owned]
+            elif self.handle.get('state') == 'allocation_unknown' or 'baseline_endpoints' in self.handle:
+                targets = [
+                    a.get('endpoint') for a in rows
+                    if a.get('endpoint') and a.get('endpoint') not in protected and a.get('endpoint') not in baseline
+                ]
+            for endpoint in targets:
+                try:
+                    path = '/tun/m/unassign/' + quote(endpoint, safe='')
+                    c = await self._tun('GET', path)
+                    if c.get('token'):
+                        await self._tun('POST', path, headers={'X-Goog-Colab-Token': c['token']})
+                except Exception:
+                    pass
+            if self.cu_ledger is not None:
+                self.cu_ledger.end_session(self.scope, reason='manual_reset')
             prev_logs = list(self.handle.get('logs') or [])[-180:]
             self.handle = {
                 'state': 'off',
@@ -875,6 +947,8 @@ class Runtime:
                 return self._public()
             reason_text = reason or ('空闲超时自动关机' if trigger == 'idle_watchdog' else '手动关机')
             endpoint = self.handle.get('endpoint')
+            protected = self._protected_endpoint_set()
+            baseline = set(self.handle.get('baseline_endpoints') or [])
             if not endpoint:
                 if self.handle.get('state') == 'allocation_unknown':
                     # Check live assignments before deciding
@@ -882,7 +956,13 @@ class Runtime:
                         rows = await self._assignments()
                     except Exception:
                         rows = []
-                    if not rows:
+                    orphan_rows = [
+                        a for a in rows
+                        if a.get('endpoint') and a.get('endpoint') not in protected and a.get('endpoint') not in baseline
+                    ]
+                    if not orphan_rows:
+                        if self.cu_ledger is not None:
+                            self.cu_ledger.end_session(self.scope, reason=trigger)
                         prev_logs = list(self.handle.get('logs') or [])[-180:]
                         self.handle = {
                             'state': 'off',
@@ -894,6 +974,8 @@ class Runtime:
                         await self._event('off', '已确认无活跃实例，状态已复位')
                         return self._public()
                     raise AdapterError('分配结果未知，先recover_allocation再关闭')
+                if self.cu_ledger is not None:
+                    self.cu_ledger.end_session(self.scope, reason=trigger)
                 if self.handle.get('state') != 'off':
                     prev_logs = list(self.handle.get('logs') or [])[-180:]
                     self.handle = {
@@ -910,7 +992,7 @@ class Runtime:
             log.info('Stopping runtime %s (trigger=%s, reason=%s)', endpoint, trigger, reason_text)
             await self._event('stopping', f'正在关闭Colab运行时（{reason_text}）')
             rows = await self._assignments()
-            if any(a.get('endpoint') == endpoint for a in rows):
+            if endpoint not in protected and any(a.get('endpoint') == endpoint for a in rows):
                 path = '/tun/m/unassign/' + quote(endpoint, safe='')
                 confirmation = await self._tun('GET', path)
                 if not confirmation.get('token'):
@@ -918,6 +1000,8 @@ class Runtime:
                 await self._tun('POST', path, headers={'X-Goog-Colab-Token': confirmation['token']})
                 if any(a.get('endpoint') == endpoint for a in await self._assignments()):
                     raise AdapterError('Colab尚未确认释放，保留句柄，请重试关闭')
+            if self.cu_ledger is not None:
+                self.cu_ledger.end_session(self.scope, reason=trigger)
             prev_logs = list(self.handle.get('logs') or [])[-180:]
             self.handle = {
                 'state': 'off',
@@ -1018,6 +1102,18 @@ class Runtime:
         result['session_cu_actual'] = actual
         result['session_cu_estimated'] = estimated
         result['session_cu_used'] = actual if actual is not None and actual > 0 else estimated
+        if self.cu_ledger is not None:
+            scope_cu = self.cu_ledger.scope_metrics(self.scope)
+            ledger_summary = self.cu_ledger.summary(account_id=aid)
+            result['cu_scope'] = self.scope
+            result['cu_breakdown'] = ledger_summary['scopes']
+            result['total_cu_used'] = scope_cu.get('total_cu_used')
+            result['rate_hourly'] = scope_cu.get('rate_hourly')
+            result['shared_account'] = scope_cu.get('shared_account')
+            if scope_cu.get('active') and h.get('endpoint'):
+                result['session_cu_actual'] = scope_cu.get('session_cu_actual')
+                result['session_cu_estimated'] = scope_cu.get('session_cu_estimated')
+                result['session_cu_used'] = scope_cu.get('session_cu_used')
         return result
 
     @staticmethod

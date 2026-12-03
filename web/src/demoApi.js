@@ -304,6 +304,134 @@ export async function demoApi(rawPath, options = {}) {
   }
   if (path === '/api/runtime/gpus') return clone(state.gpus);
   if (path === '/api/runtime/logs') return clone(state.runtime.logs);
+
+  if (!state.llmConfig) {
+    state.llmConfig = {
+      preset_id: 'huihui-qwen3.8-27b-ud-q4-k-xl',
+      repo_id: 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
+      filename: 'Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf',
+      mmproj_filename: 'mmproj-model-bf16.gguf',
+      model_alias: 'qwen3.8-27b-uncensored',
+      gpu: 'L4',
+      mode: 'temporary',
+      idle_minutes: 60,
+      ctx_size: 32768,
+      kv_cache_type: 'q8_0',
+      parallel: 2,
+      gpu_layers: 999,
+      enable_thinking: true,
+      enable_vision: false,
+      has_hf_token: false,
+      account_id: '',
+      gpu_strategy: 'single',
+      fallback_gpus: ['L4', 'A100', 'H100', 'G4'],
+      min_vram_gb: 24,
+      auto_retry: false,
+      max_retries: 20,
+      retry_interval: 30,
+    };
+  }
+  if (!state.llmRuntime) {
+    state.llmRuntime = {
+      state: 'off',
+      gpu: 'L4',
+      mode: 'temporary',
+      model_alias: 'qwen3.8-27b-uncensored',
+      colab_account: state.settings.active_colab_account || 'default',
+      active_colab_account: state.settings.active_colab_account || 'default',
+      uptime: 0,
+      request_count: 0,
+      active_requests: 0,
+      quota: clone(state.runtime.quota),
+      session_cu_used: null,
+      rate_hourly: 0,
+      total_cu_used: 0,
+      shared_account: false,
+      logs: [{ time: Math.floor(Date.now() / 1000), state: 'off', message: '[Demo] 大模型运行时待机中' }],
+      config: clone(state.llmConfig),
+      cu_breakdown: {
+        image: { scope: 'image', label: '生图', active: state.runtime.state === 'ready', session_cu_used: null, rate_hourly: 0, total_cu_used: 0, history: [] },
+        llm: { scope: 'llm', label: '大模型', active: false, session_cu_used: null, rate_hourly: 0, total_cu_used: 0, history: [] },
+      },
+    };
+  }
+
+  if (path === '/api/llm/presets') {
+    return {
+      presets: [
+        {
+          id: 'huihui-qwen3.8-27b-ud-q4-k-xl',
+          label: 'Qwen3.8-27B 无审核 · Huihui UD-Q4_K_XL（推荐 L4）',
+          repo_id: 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
+          filename: 'Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf',
+          mmproj_filename: 'mmproj-model-bf16.gguf',
+          model_alias: 'qwen3.8-27b-uncensored',
+          size_gb: 16.2,
+          mmproj_gb: 0.87,
+          recommended_gpu: 'L4',
+          default_ctx_size: 32768,
+          uncensored: true,
+          notes: 'Demo 预设：16.2 GB 适配 24 GB L4',
+        },
+      ],
+      default_config: clone(state.llmConfig),
+    };
+  }
+  if (path === '/api/llm/runtime' && method === 'GET') {
+    state.llmRuntime.config = clone(state.llmConfig);
+    state.llmRuntime.quota = clone(state.runtime.quota);
+    return clone(state.llmRuntime);
+  }
+  if (path === '/api/llm/runtime/gpus') return clone(state.gpus);
+  if (path === '/api/llm/runtime/logs') return { logs: clone(state.llmRuntime.logs), server_log: '[Demo] llama-server ready on 127.0.0.1:8080' };
+  if (path === '/api/llm/config' && method === 'PATCH') {
+    state.llmConfig = { ...state.llmConfig, ...body };
+    delete state.llmConfig.hf_token;
+    state.llmRuntime.config = clone(state.llmConfig);
+    state.llmRuntime.model_alias = state.llmConfig.model_alias;
+    return { ok: true, config: clone(state.llmConfig) };
+  }
+  if (path.startsWith('/api/llm/runtime/') && method === 'POST') {
+    const action = path.split('/').pop();
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (action === 'stop' || action === 'reset') {
+      state.llmRuntime = {
+        ...state.llmRuntime,
+        state: 'off',
+        memory_used: 0,
+        rate_hourly: 0,
+        logs: [...state.llmRuntime.logs, { time: nowSec, state: 'off', message: `[Demo] LLM ${action}` }],
+      };
+    } else {
+      state.llmConfig = { ...state.llmConfig, ...body };
+      delete state.llmConfig.hf_token;
+      state.llmRuntime = {
+        ...state.llmRuntime,
+        state: 'ready',
+        gpu: state.llmConfig.gpu || 'L4',
+        actual_gpu: `NVIDIA ${state.llmConfig.gpu || 'L4'}`,
+        model_alias: state.llmConfig.model_alias || 'qwen3.8-27b-uncensored',
+        memory_used: Math.round(19.8 * 1073741824),
+        memory_total: 24 * 1073741824,
+        uptime: 18,
+        rate_hourly: 4.82,
+        session_cu_used: 0.02,
+        config: clone(state.llmConfig),
+        logs: [...state.llmRuntime.logs, { time: nowSec, state: 'ready', message: `[Demo] LLM ${action} ready` }],
+      };
+    }
+    return clone(state.llmRuntime);
+  }
+  if (path === '/api/cu/summary') {
+    return {
+      scopes: clone(state.llmRuntime.cu_breakdown),
+      learned_gpu_rates: { L4: 4.82, G4: 12.0 },
+      combined_total_cu_used: 0,
+    };
+  }
+  if (path === '/api/cu/reset-totals' && method === 'POST') {
+    return { scopes: clone(state.llmRuntime.cu_breakdown), combined_total_cu_used: 0 };
+  }
   if (path.startsWith('/api/runtime/') && method === 'POST') {
     const action = path.split('/').pop();
     const nowSec = Math.floor(Date.now() / 1000);

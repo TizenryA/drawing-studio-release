@@ -4,6 +4,7 @@ import math
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -454,10 +455,15 @@ class Database:
             _tasks_index_row(record),
         )
 
+    @contextmanager
     def connect(self):
         c = sqlite3.connect(self.path, timeout=30)
         c.row_factory = sqlite3.Row
-        return c
+        try:
+            with c:
+                yield c
+        finally:
+            c.close()
 
     def list(self, kind):
         with self.lock, self.connect() as c:

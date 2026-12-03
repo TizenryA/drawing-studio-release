@@ -166,8 +166,12 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
   const at = ({ waiting_for_capacity: 0, allocating: 0, bootstrapping: 1, syncing: 1, starting: 2, starting_comfy: 2, ready: 3 })[runtime?.state] ?? -1;
 
   const balance = runtime?.quota?.balance ?? gpuInfo?.balance;
-  const rate = runtime?.quota?.consumption_rate ?? gpuInfo?.consumption_rate;
+  const imgScopeCu = runtime?.cu_breakdown?.image;
+  const llmScopeCu = runtime?.cu_breakdown?.llm;
+  const rate = runtime?.rate_hourly > 0 ? runtime.rate_hourly : (runtime?.quota?.consumption_rate ?? gpuInfo?.consumption_rate);
   const sessionCu = runtime?.session_cu_used;
+  const totalImgCu = runtime?.total_cu_used ?? imgScopeCu?.total_cu_used ?? 0;
+  const sharedAccount = Boolean(runtime?.shared_account || llmScopeCu?.active);
   const activeTasks = tasks.filter(isTaskActive);
 
   return (
@@ -224,12 +228,22 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
             <div className="kpi-card">
               <small><Coins size={12} style={{ verticalAlign: '-2px', marginRight: '4px' }} />账号剩余额度</small>
               <strong>{balance != null ? formatCu(balance) : '—'}</strong>
-              <span>{gpuInfo?.assignments_count != null ? `活跃实例 ${gpuInfo.assignments_count} 个` : 'Colab Compute Units'}</span>
+              <span>
+                {sharedAccount
+                  ? `共享账号中（大模型占 ${Number(llmScopeCu?.rate_hourly || 0).toFixed(2)} CU/h，已独立分账）`
+                  : gpuInfo?.assignments_count != null
+                    ? `活跃实例 ${gpuInfo.assignments_count} 个`
+                    : 'Colab Compute Units'}
+              </span>
             </div>
             <div className="kpi-card">
-              <small>实时耗电与本次已耗</small>
+              <small>生图耗电与本次已耗</small>
               <strong>{sessionCu != null && sessionCu > 0 ? formatCu(sessionCu) : rate > 0 ? `${Number(rate).toFixed(2)} CU/h` : '0.00 CU/h'}</strong>
-              <span>{rate > 0 ? `当前费率 ${Number(rate).toFixed(2)} CU/h` : '未开机无消耗'}</span>
+              <span>
+                {rate > 0
+                  ? `生图费率 ${Number(rate).toFixed(2)} CU/h · 累计 ${Number(totalImgCu).toFixed(2)} CU`
+                  : `生图累计 ${Number(totalImgCu).toFixed(2)} CU`}
+              </span>
             </div>
             <div className="kpi-card">
               <small>{isDisconnected ? '本次累计运行' : '运行时长'}</small>

@@ -183,8 +183,8 @@ class Drive:
         result = (await self._request('GET', '/files', params=params)).json()
         return bool(result.get('files'))
 
-    async def scan(self):
-        """Read-only scan. Finds legacy folders plus explicit mappings; creates no folders."""
+    async def scan(self, *, init_if_missing=False):
+        """Scan Drive models; when init_if_missing=True and DrawingStudio/models are absent, initialize folders."""
         s = self.settings()
         roots = s.get('drive_folders') or {}
         allrows = await self._list('trashed=false')
@@ -204,6 +204,19 @@ class Drive:
         elif not scope_roots:
             root_name = s.get('drive_root_name') or 'DrawingStudio'
             scope_roots.update(fid for fid, row in folders.items() if row.get('name') == root_name)
+        if init_if_missing:
+            has_models_folder = bool(roots) or any(
+                row.get('name') == 'models' and any(p in scope_roots for p in (row.get('parents') or []))
+                for row in folders.values()
+            )
+            if not scope_roots or not has_models_folder:
+                created = await self.folders()
+                if created.get('root') and not roots and not s.get('drive_root_id'):
+                    scope_roots.add(str(created['root']))
+                for kind in KINDS:
+                    if created.get(kind):
+                        kind_by_folder.setdefault(str(created[kind]), kind)
+                        scope_roots.add(str(created[kind]))
         # No implicit adoption of unrelated projects. Missing DrawingStudio means an empty scan.
         allowed = set(scope_roots)
         changed = True

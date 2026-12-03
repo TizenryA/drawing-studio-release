@@ -4,7 +4,7 @@ import {
   Image as ImageIcon, Film, Sparkles, SlidersHorizontal, Cpu, Layers, ChevronRight, RotateCcw, LayoutGrid,
 } from 'lucide-react';
 import { api, list, post, upload, enc } from '../api';
-import { Button, IconButton, Field, NumberField, Section, Fold, ErrorBox, Cover, Status, TaskStatus, taskStage, stateNames } from '../ui';
+import { Button, IconButton, Field, NumberField, Section, Fold, ErrorBox, Cover, Status, TaskStatus, TaskProgress, taskStage, stateNames } from '../ui';
 import { LoraPicker, WorkflowPicker, ModelPicker, UpscaleModal, baseUpscale, PromptParserModal } from '../components/Pickers';
 import SeedVR2Panel from '../components/SeedVR2Panel';
 import {
@@ -386,21 +386,46 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
   const frozenLora = hasCustomWorkflow && loraNodes.length === 0;
   const frozenGraph = hasCustomWorkflow;
   const activeLoras = p.loras.filter(l => l.enabled !== false);
+  const activeTasks = validTasks(tasks)
+    .filter(t => ['queued', 'running'].includes(t.status))
+    .sort((a, b) => (a.status === 'running' ? 0 : 1) - (b.status === 'running' ? 0 : 1));
   const currentModel = models.find(m => m.id === p.model || m.filename === p.model || m.name === p.model || m.comfy_name === p.model);
 
   const builtinModelRefs = hasCustomWorkflow
     ? Object.values(selectedWorkflow.workflow || {}).flatMap(n => {
         const i = n?.inputs || {};
+        const cls = String(n?.class_type || '');
         const items = [];
-        for (const [k, role] of [['unet_name', '底模'], ['ckpt_name', '底模'], ['clip_name', 'CLIP'], ['clip_name1', 'CLIP'], ['vae_name', 'VAE']]) {
+        const fields = [
+          ['unet_name', '底模'],
+          ['ckpt_name', '底模'],
+          ['clip_name', 'CLIP'],
+          ['clip_name1', 'CLIP'],
+          ['clip_name2', 'CLIP2'],
+          ['clip_name3', 'CLIP3'],
+          ['vae_name', 'VAE'],
+          ['lora_name', 'LoRA'],
+          ['model_name', cls.includes('Latent') ? 'Latent放大' : '超分'],
+        ];
+        if (cls.startsWith('SeedVR2')) {
+          fields.push(['model', cls.includes('VAE') ? 'VAE' : 'DiT']);
+        }
+        for (const [k, role] of fields) {
           if (typeof i[k] === 'string' && i[k]) {
             const matched = models.find(m => [m.id, m.name, m.filename, m.comfy_name].includes(i[k]));
-            items.push({ role, name: cleanModelName(matched?.name || i[k]), ready: matched ? taskStage(matched) === 'ready' : false });
+            items.push({
+              role,
+              name: cleanModelName(matched?.name || i[k]),
+              filename: i[k],
+              indexed: Boolean(matched),
+              ready: matched ? taskStage(matched) === 'ready' : false,
+            });
           }
         }
         return items;
       })
     : [];
+  const unindexedBuiltinModels = builtinModelRefs.filter(r => !r.indexed);
 
   const wfMeta = selectedWorkflow ? classifyWorkflow(selectedWorkflow) : null;
   const isBf16Selected = (selectedWorkflow?.id || '').includes('bf16');
@@ -690,10 +715,20 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
                   {builtinModelRefs.length > 0 && (
                     <div className="row wrap" style={{ gap: '6px' }}>
                       {builtinModelRefs.map((ref, idx) => (
-                        <span key={idx} className={`pill ${ref.ready ? 'tone-ok' : 'tone-muted'}`}>
-                          {ref.role}：{ref.name}
+                        <span key={idx} className={`pill ${ref.ready ? 'tone-ok' : ref.indexed ? 'tone-muted' : 'tone-warn'}`}>
+                          {ref.role}：{ref.name}{ref.indexed ? '' : '（未入库）'}
                         </span>
                       ))}
+                    </div>
+                  )}
+                  {unindexedBuiltinModels.length > 0 && (
+                    <div className="res-vram-warn" role="status">
+                      <div>
+                        有 {unindexedBuiltinModels.length} 个模型尚未在 Google Drive 索引中（{unindexedBuiltinModels.map(r => r.filename).join('、')}）；若 GPU 未预装该模型，请先上传至 Drive 的 DrawingStudio/models/ 对应子目录并扫描。
+                      </div>
+                      <Button className="mini-btn" style={{ marginTop: '6px' }} onClick={() => navigate('models')}>
+                        前往模型库扫描
+                      </Button>
                     </div>
                   )}
                 </div>
@@ -1381,6 +1416,25 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
       {/* Bottom sticky Generate Bar */}
       <div className="generate-bar">
         <ErrorBox error={error} />
+        {activeTasks.length > 0 && (
+          <button
+            type="button"
+            className="draw-active-strip"
+            onClick={() => {
+              navigate('tasks');
+              window.dispatchEvent(new CustomEvent('studio:task', { detail: activeTasks[0].id }));
+            }}
+          >
+            <div className="row between" style={{ gap: '8px', width: '100%', minWidth: 0 }}>
+              <span className="row grow" style={{ gap: '6px', minWidth: 0 }}>
+                <strong className="truncate">{taskTitle(activeTasks[0], workflows, models)}</strong>
+                {activeTasks.length > 1 && <span className="pill tone-info">+{activeTasks.length - 1}</span>}
+              </span>
+              <TaskStatus task={activeTasks[0]} />
+            </div>
+            <TaskProgress task={activeTasks[0]} />
+          </button>
+        )}
         {runtime?.state !== 'ready' && (
           <button type="button" className="gpu-warn-pill" onClick={() => navigate('machine')}>
             <Cpu size={14} />

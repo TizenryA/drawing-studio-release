@@ -1,0 +1,65 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildOpenAiSnippets,
+  estimateLlmVramGb,
+  getLlmViewState,
+  getLlmVramWarning,
+  splitThinkContent,
+} from './llmState.js';
+
+test('getLlmViewState maps off, bootstrapping stages, ready, and disconnected cleanly', () => {
+  const off = getLlmViewState({ state: 'off' }, '');
+  assert.equal(off.active, false);
+  assert.equal(off.canStart, true);
+  assert.equal(off.needsReset, false);
+
+  const downloading = getLlmViewState({ state: 'downloading_model', runtime_id: 'ep-1' }, '');
+  assert.equal(downloading.active, true);
+  assert.equal(downloading.ready, false);
+
+  const ready = getLlmViewState({ state: 'ready', runtime_id: 'ep-1', model_alias: 'qwen3.8-27b-uncensored', memory_used: 18e9, memory_total: 24e9 }, '');
+  assert.equal(ready.ready, true);
+  assert.equal(ready.showMemory, true);
+  assert.match(ready.statusSubtitle, /qwen3\.8-27b-uncensored/);
+
+  const disc = getLlmViewState({ state: 'disconnected', runtime_id: 'ep-1', memory_used: 18e9, memory_total: 24e9 }, '');
+  assert.equal(disc.needsReset, true);
+  assert.equal(disc.showMemory, false);
+});
+
+test('getLlmVramWarning flags tight or oversized configs on L4 24GB', () => {
+  const est = estimateLlmVramGb({ modelSizeGb: 16.2, enableVision: false, ctxSize: 32768, kvCacheType: 'q8_0' });
+  assert.ok(est > 18 && est < 21);
+
+  const ok = getLlmVramWarning({ gpu: 'L4', modelSizeGb: 16.2, enableVision: false, ctxSize: 32768, kvCacheType: 'q8_0' });
+  assert.equal(ok.level, 'ok');
+
+  const warn = getLlmVramWarning({ gpu: 'L4', modelSizeGb: 16.2, mmprojGb: 0.87, enableVision: true, ctxSize: 65536, kvCacheType: 'q8_0' });
+  assert.ok(['warn', 'danger'].includes(warn.level));
+
+  const danger = getLlmVramWarning({ gpu: 'L4', modelSizeGb: 27.1, enableVision: false, ctxSize: 32768, kvCacheType: 'q8_0' });
+  assert.equal(danger.level, 'danger');
+});
+
+test('buildOpenAiSnippets builds valid baseUrl and curl/python snippets', () => {
+  const res = buildOpenAiSnippets({
+    origin: 'https://drawing.tizenty.xyz/',
+    basePath: '/api/llm/v1',
+    modelAlias: 'qwen3.8-27b-uncensored',
+  });
+  assert.equal(res.baseUrl, 'https://drawing.tizenty.xyz/api/llm/v1');
+  assert.match(res.curl, /https:\/\/drawing\.tizenty\.xyz\/api\/llm\/v1\/chat\/completions/);
+  assert.match(res.python, /base_url="https:\/\/drawing\.tizenty\.xyz\/api\/llm\/v1"/);
+  assert.match(res.python, /model="qwen3\.8-27b-uncensored"/);
+});
+
+test('splitThinkContent handles plain text, streaming open think, and closed think', () => {
+  assert.deepEqual(splitThinkContent('你好'), { think: '', answer: '你好', thinkingInProgress: false });
+  assert.deepEqual(splitThinkContent('<think>先想一下'), { think: '先想一下', answer: '', thinkingInProgress: true });
+  assert.deepEqual(splitThinkContent('<think>思考内容</think>\n正式回答'), {
+    think: '思考内容',
+    answer: '正式回答',
+    thinkingInProgress: false,
+  });
+});
