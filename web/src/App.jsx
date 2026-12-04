@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Cpu, PenLine, Boxes, Images, Settings, Check, LogIn, Sparkles } from 'lucide-react';
+import { Cpu, PenLine, Boxes, Images, Settings, Check, LogIn, Sparkles, ChevronDown, ChevronUp } from 'lucide-react';
 import { api, list, post, resetDemo } from './api';
-import { IconButton, ErrorBox, Status, isTaskActive } from './ui';
+import { IconButton, ErrorBox, Status, TaskStatus, TaskProgress, isTaskActive, taskStage } from './ui';
 import Machine from './pages/Machine';
 import LlmStudio from './pages/LlmStudio';
 import { videoPayload } from './h3Video';
-import { workflowParams, formatCu, normalizeTasksResponse, upsertTaskList } from './taskData';
+import { workflowParams, formatCu, normalizeTasksResponse, upsertTaskList, validTasks, taskTitle, h3VariantMeta, cleanModelName } from './taskData';
 import Draw, { defaultParams } from './pages/Draw';
 import Models from './pages/Models';
 import Gallery from './pages/Gallery';
@@ -15,7 +15,6 @@ import { Button } from './ui';
 
 const pages = [
   ['draw', '绘图', PenLine],
-  ['llm', '大模型', Sparkles],
   ['tasks', '任务', Cpu],
   ['models', '模型', Boxes],
   ['gallery', '图库', Images],
@@ -74,6 +73,10 @@ export default function App() {
   const [loginError, setLoginError] = useState('');
   const [password, setPassword] = useState('');
   const [logging, setLogging] = useState(false);
+  const [floatMinimized, setFloatMinimized] = useState(false);
+  const [pendingAutoGen, setPendingAutoGen] = useState(null);
+  const autoGenFiredRef = useRef(new Set());
+  const cancelPendingAutoGen = useCallback(() => setPendingAutoGen(null), []);
 
   const tasksRef = useRef(tasks);
   useEffect(() => { tasksRef.current = tasks; }, [tasks]);
@@ -357,10 +360,11 @@ export default function App() {
   };
 
   const pickH3Workflow = (prefix, preferInt8) => {
-    const exact = workflows.find(w => w.id === `${prefix}-8step-${preferInt8 ? 'int8' : 'bf16'}`);
+    const targetPrec = preferInt8 ? 'int8' : 'bf16';
+    const exact = workflows.find(w => w.id === `${prefix}-8step-${targetPrec}`);
     return (
       exact ||
-      workflows.find(w => w.id.startsWith(prefix) && (preferInt8 ? w.id.endsWith('-int8') : w.id.endsWith('-bf16'))) ||
+      workflows.find(w => w.id.startsWith(prefix) && h3VariantMeta(w)?.precision === targetPrec) ||
       workflows.find(w => w.id.startsWith(prefix))
     );
   };
@@ -462,7 +466,39 @@ export default function App() {
     continueVideo,
     keyframeFromVideo,
     navigate,
+    pendingAutoGen,
+    setPendingAutoGen,
+    cancelPendingAutoGen,
   };
+
+  useEffect(() => {
+    if (!pendingAutoGen) return;
+    if (runtime?.state && runtime.state !== 'ready') {
+      setPendingAutoGen(null);
+      setNotice('GPU 状态已变更，已取消同步后自动生图');
+      return;
+    }
+    const tracked = pendingAutoGen.modelIds.map(id => models.find(m => m.id === id)).filter(Boolean);
+    if (tracked.length !== pendingAutoGen.modelIds.length) return;
+    const failedModel = tracked.find(m => ['failed', 'error', 'cancelled'].includes(taskStage(m)));
+    if (failedModel) {
+      setPendingAutoGen(null);
+      setNotice(`模型「${cleanModelName(failedModel.name || failedModel.filename)}」同步未完成，已取消自动生图；可重试同步后再生成`);
+      return;
+    }
+    if (tracked.every(m => taskStage(m) === 'ready') && !autoGenFiredRef.current.has(pendingAutoGen.id)) {
+      autoGenFiredRef.current.add(pendingAutoGen.id);
+      const job = pendingAutoGen;
+      setPendingAutoGen(null);
+      submit(job.payload)
+        .then(() => {
+          setNotice(`所需模型已全部就绪，已自动提交：${job.title}`);
+        })
+        .catch(e => {
+          setNotice(`自动提交生图失败：${e.message}`);
+        });
+    }
+  }, [models, pendingAutoGen, runtime?.state]);
 
   useEffect(() => {
     const f = () => {
@@ -488,7 +524,11 @@ export default function App() {
     setNotice('演示环境已重置为初始状态');
   };
 
-  const activeCount = tasks.filter(isTaskActive).length;
+  const activeTasks = validTasks(tasks)
+    .filter(isTaskActive)
+    .sort((a, b) => (a.status === 'running' ? 0 : 1) - (b.status === 'running' ? 0 : 1));
+  const activeCount = activeTasks.length;
+  const primaryActiveTask = activeTasks[0] || null;
   const cuBalance = runtime?.quota?.balance ?? llmRuntime?.quota?.balance;
   const cuRate = runtime?.quota?.consumption_rate ?? llmRuntime?.quota?.consumption_rate;
 
@@ -498,7 +538,7 @@ export default function App() {
         <div className="demo-banner" role="region" aria-label="在线演示说明">
           <div className="demo-banner-text">
             <span className="demo-badge">DEMO 预览</span>
-            <span>当前为浏览器本地模拟状态（零算力消耗），支持模拟出图、MOSS 坐标排版与 38 个公开工作流预览</span>
+            <span>当前为浏览器本地模拟状态（零算力消耗），支持模拟出图、MOSS 坐标排版与 39 个公开工作流预览</span>
           </div>
           <div className="demo-banner-actions">
             <button type="button" className="demo-banner-btn" onClick={handleResetDemo}>重置演示</button>
@@ -509,7 +549,7 @@ export default function App() {
       <main className={`page page-${page}`}>
         <header className="page-title">
           <div className="row" style={{ gap: '18px' }}>
-            <h1>{page === 'machine' ? '机器与额度' : pages.find(p => p[0] === page)?.[1]}</h1>
+            <h1>{page === 'machine' ? '机器与额度' : page === 'llm' ? '大模型 LLM' : pages.find(p => p[0] === page)?.[1]}</h1>
             <nav className="top-nav" aria-label="桌面导航">
               {pages.map(([id, label, Icon]) => (
                 <button
@@ -529,17 +569,17 @@ export default function App() {
 
           <div className="title-right">
             <button
-              className={`gpu-entry llm-entry ${page === 'llm' ? 'active' : ''}`}
-              aria-label="大模型 L4 运行时管理"
+              className={`gpu-entry llm-entry ${page === 'llm' ? 'active' : ''} ${!llmRuntime?.state || llmRuntime.state === 'off' ? 'is-off' : ''}`.trim()}
+              aria-label="LLM 大模型运行时管理"
               onClick={() => navigate('llm')}
             >
               <Sparkles size={14} />
-              <span>{llmRuntime?.gpu || llmRuntime?.config?.gpu || 'L4'}</span>
+              <span>LLM · {llmRuntime?.gpu || llmRuntime?.config?.gpu || 'L4'}</span>
               <Status state={llmRuntime?.state || 'off'} />
             </button>
-            <button className={`gpu-entry ${page === 'machine' ? 'active' : ''}`} aria-label="GPU 机器与额度管理" onClick={() => navigate('machine')}>
+            <button className={`gpu-entry ${page === 'machine' ? 'active' : ''}`} aria-label="绘图 GPU 机器与额度管理" onClick={() => navigate('machine')}>
               <Cpu size={15} />
-              <span>{runtime?.gpu || 'GPU'}</span>
+              <span>绘图 · {runtime?.actual_gpu || runtime?.gpu || 'GPU'}</span>
               <Status state={runtime?.state} />
               {cuBalance != null && (
                 <span className="cu-top-pill">
@@ -582,6 +622,45 @@ export default function App() {
         ))}
       </nav>
 
+      {primaryActiveTask && page !== 'tasks' && page !== 'draw' && (
+        <aside className={`global-task-float ${floatMinimized ? 'minimized' : ''}`} aria-label="后台生成任务进度">
+          {floatMinimized ? (
+            <button type="button" className="global-task-pill" onClick={() => setFloatMinimized(false)}>
+              <span>后台任务 ({activeCount})</span>
+              <TaskStatus task={primaryActiveTask} />
+              <ChevronUp size={14} />
+            </button>
+          ) : (
+            <div className="global-task-card">
+              <div className="row between" style={{ gap: '8px', alignItems: 'center' }}>
+                <span className="muted" style={{ fontSize: '11px', fontWeight: 600 }}>
+                  正在执行{activeCount > 1 ? ` · 共 ${activeCount} 项` : ''}
+                </span>
+                <div className="row" style={{ gap: '4px', flexShrink: 0 }}>
+                  <TaskStatus task={primaryActiveTask} />
+                  <IconButton
+                    icon={ChevronDown}
+                    label="收起悬浮进度"
+                    className="mini-icon-btn"
+                    onClick={() => setFloatMinimized(true)}
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                className="global-task-jump"
+                onClick={() => {
+                  navigate('tasks');
+                  window.dispatchEvent(new CustomEvent('studio:task', { detail: primaryActiveTask.id }));
+                }}
+              >
+                <strong className="truncate">{taskTitle(primaryActiveTask, workflows, models)}</strong>
+                <TaskProgress task={primaryActiveTask} />
+              </button>
+            </div>
+          )}
+        </aside>
+      )}
       {notice && <div className="toast" role="status"><Check size={16} />{notice}</div>}
       {settingsOpen && (
         <SettingsPanel settings={settings} theme={theme} setTheme={setTheme} onClose={() => setSettingsOpen(false)} refresh={refresh} setNotice={setNotice} initialError={errors.settings} />

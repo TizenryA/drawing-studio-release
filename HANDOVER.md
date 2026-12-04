@@ -1,12 +1,17 @@
-# Drawing Studio (`v1.0.47`) 源码与架构交接文档
+# Drawing Studio (`v1.0.48`) 源码与架构交接文档
 
-本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.0.47` 公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
+本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.0.48` 公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
 
 ---
 
 ## 1. 版本基线与演进历史
 
-- **源码基线版本**：`1.0.47`（`backend/main.py` 中的 `FastAPI(..., version='1.0.47')`、`GET /api/health` 返回 `{"ok": true, "version": "1.0.47"}`、`web/package.json` 版本号 `1.0.47`、`android/app/build.gradle` `versionName "1.0.47"`）。
+- **源码基线版本**：`1.0.48`（`backend/main.py` 中的 `FastAPI(..., version='1.0.48')`、`GET /api/health` 返回 `{"ok": true, "version": "1.0.48"}`、`web/package.json` 版本号 `1.0.48`、`android/app/build.gradle` `versionCode 10048` / `versionName "1.0.48"`）。
+- **`1.0.47` → `1.0.48` 核心变更**：
+  - **独立子进程模型同步 + `start` 超时幂等重试 + 生图前缺模拦截与自动提交（Issue #3 追评）**：在 [backend/comfy.py](./backend/comfy.py) 新增 `SYNC_SUBPROCESS_BOOTSTRAP` 并改造 `SYNC_CONTROL`，将 Drive → GPU 下载工作器彻底隔离到独立 `subprocess.Popen` 子进程（通过受保护的临时目录 `status_<job_id>.json` / `lease_<job_id>.txt` / `cancel_<job_id>.flag` 通信、`stdin` 管道传入凭证不落盘、`start` 按 `path + fingerprint` 幂等重连），同时 `Comfy.sync_model()` 支持最多 `3` 次 `start` 瞬态超时重试与 `6` 次 `poll` 重试；在前端 [web/src/taskData.js](./web/src/taskData.js) 新增 `collectMissingWorkflowModels()`，并在 [Draw.jsx](./web/src/pages/Draw.jsx)、[Models.jsx](./web/src/pages/Models.jsx) 与 [App.jsx](./web/src/App.jsx) 实现点「生成」前置缺模检查弹窗、一键送入「模型」页队列（活动下载置顶 + 明确标记「待下载 / 排队中」）、内联预同步按钮以及全部就绪后自动触发本次生成；
+  - **Windows UTF-8 编码兼容（Issue #5 追评）**：[ops/start-windows.bat](./ops/start-windows.bat) 与 [ops/start-windows.ps1](./ops/start-windows.ps1) 注入 `PYTHONUTF8=1`，并将 [runtime.py](./backend/runtime.py)、[main.py](./backend/main.py)、[gallery.py](./backend/gallery.py)、[drive.py](./backend/drive.py) 与 [comfy.py](./backend/comfy.py) 中文本读写补全显式 `encoding='utf-8'`；
+  - **预设工作流分类分级、H3 三排快捷矩阵与就绪筛选（Issue #6）**：在 [taskData.js](./web/src/taskData.js) 新增 `h3VariantMeta()` / `findH3Workflow()` / `getH3Availability()` / `inspectWorkflowModels()` / `groupWorkflowsByBase()` / `workflowSupportsLora()`，修复 Ref2V BF16 工作流高亮误判，并在 [Draw.jsx](./web/src/pages/Draw.jsx) 呈现 **路线 × 精度 × 档位（8步极速 / 20步高质 / 8步+1.2×精修）** 3 排矩阵（不支持项自动置灰），放开 `moss-base` / `moss-sft` / `anima-base` 的自由叠 LoRA；[Pickers.jsx](./web/src/components/Pickers.jsx) `WorkflowPicker` 顶部增加「只看已就绪」过滤、细化缺模状态胶囊（如「底模就绪 · 缺 1 LoRA」），并按底模折叠归纳衍生 LoRA 预设；
+  - **算力开关、顶栏去重与生态体验（Issue #7 全 5 项）**：后端 `Runtime.reserve_start()` / `start()` 与 `/api/runtime/start` 完整接收与持久化 `high_ram`，前端 [Machine.jsx](./web/src/pages/Machine.jsx) 暴露「启用高内存（High-RAM）」开关（自动排除已默认高内存的 `L4` / `V5E1` / `V6E1`）并修正隧道断开的计费警告文案；[App.jsx](./web/src/App.jsx) 左侧主导航移除重复的「大模型」并明确右上角胶囊标识 `LLM ·` / `绘图 ·`；新增纯净基础预设 [workflows/anima-base.json](./workflows/anima-base.json)（总计 31 个公开预置工作流 / 39 个总工作流）；在 [Settings.jsx](./web/src/pages/Settings.jsx) 与 [README.md](./README.md) 补充本地 Coding Agent 接入引导并在 [App.jsx](./web/src/App.jsx) 增加全局可折叠 SSE 悬浮任务进度条（`.global-task-float`）。
 - **`1.0.46` → `1.0.47` 核心变更**：
   - **LLM Studio 独立 Colab 大模型工作台**：新增 `backend/llm_runtime.py`（`LlmRuntime`）、`colab/llm_bootstrap.py`、前端 `web/src/pages/LlmStudio.jsx` 与 `web/src/llmState.js`，支持按独立 Colab 账号/卡型一键部署量化 `llama-server`，内置预设、Think 内容拆分展示、OpenAI 兼容接口（`/v1/models`、`/v1/chat/completions`、`/api/llm/v1/*`）与生图/大模型跨运行时端点隔离保护；
   - **独立分账 CU 算力账本**：新增 `backend/cu_accounting.py`（`CuLedger`）及 `/api/cu/summary`、`/api/cu/reset-totals` 路由，拆分统计生图（`image`）与大模型（`llm`）会话耗电速率与累计消耗；

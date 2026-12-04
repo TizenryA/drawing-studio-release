@@ -346,21 +346,92 @@ export function taskSpecLine(task) {
   return parts.join(' · ');
 }
 
+export function h3VariantMeta(w) {
+  if (!w) return null;
+  const id = String(w.id || '').toLowerCase();
+  const name = String(w.name || '');
+  const nameLower = name.toLowerCase();
+  const mode = h3Mode(w);
+  if (!mode && !id.startsWith('h3-')) return null;
+
+  let route = 'ref';
+  if (mode === 'keyframes' || id.includes('keyframes')) route = 'keyframes';
+  else if (mode === 'continue' || id.includes('continue')) route = 'continue';
+  else if (id.endsWith('-text') || name.includes('文生视频')) route = 'text';
+  else if (mode === 'ref') route = 'ref';
+
+  const nodes = Object.values(w.workflow || {});
+  const unetNames = nodes
+    .filter(n => ['UNETLoader', 'CheckpointLoaderSimple'].includes(n?.class_type))
+    .map(n => String(n?.inputs?.unet_name || n?.inputs?.ckpt_name || '').toLowerCase());
+  let precision = 'bf16';
+  if (unetNames.some(u => u.includes('int8'))) precision = 'int8';
+  else if (unetNames.some(u => u.includes('bf16'))) precision = 'bf16';
+  else if (id.includes('int8') || nameLower.includes('int8')) precision = 'int8';
+
+  const hasLatentUpscaler = nodes.some(n => String(n?.class_type || '').toLowerCase().includes('latentupscale'));
+  let tier = 'fast8';
+  if (id.includes('refine8') || name.includes('潜空间精修') || hasLatentUpscaler) tier = 'refine8';
+  else if (id.includes('hq20') || name.includes('20步')) tier = 'hq20';
+
+  return { route, precision, tier, isStudio: id.startsWith('h3-studio-') };
+}
+
+export function findH3Workflow(workflows = [], { route = 'keyframes', precision = 'int8', tier = 'fast8', currentId = '' } = {}) {
+  const preferFull = String(currentId || '').startsWith('h3-full-');
+  const candidates = (workflows || [])
+    .map(w => ({ w, h3: h3VariantMeta(w) }))
+    .filter(x => x.h3 && x.h3.route === route);
+  if (!candidates.length) return null;
+
+  const score = x =>
+    (x.h3.precision === precision ? 100 : 0) +
+    (x.h3.tier === tier ? 50 : x.h3.tier === 'fast8' ? 10 : 0) -
+    (preferFull ? (x.h3.isStudio ? 1 : 0) : (x.h3.isStudio ? 0 : 1));
+  candidates.sort((a, b) => score(b) - score(a));
+  return candidates[0].w;
+}
+
+export function getH3Availability(workflows = [], route = 'keyframes', precision = 'int8') {
+  const routes = new Set();
+  const precisions = new Set();
+  const tiers = new Set();
+  const allTiersForRoute = new Set();
+  for (const w of workflows || []) {
+    const h3 = h3VariantMeta(w);
+    if (!h3) continue;
+    routes.add(h3.route);
+    if (h3.route === route) {
+      precisions.add(h3.precision);
+      allTiersForRoute.add(h3.tier);
+      if (h3.precision === precision) tiers.add(h3.tier);
+    }
+  }
+  return {
+    routes,
+    precisions,
+    tiers: tiers.size ? tiers : allTiersForRoute,
+  };
+}
+
 export function classifyWorkflow(w) {
   const id = String(w?.id || '').toLowerCase();
-  const mode = h3Mode(w);
-  if (mode || id.startsWith('h3-')) {
-    const isBf16 = id.includes('bf16');
-    const isInt8 = id.includes('int8');
-    const isHq20 = id.includes('hq20');
+  const h3 = h3VariantMeta(w);
+  if (h3) {
     const badges = [];
-    if (mode === 'keyframes') badges.push('路线A·多关键帧');
-    else if (mode === 'continue') badges.push('路线B·尾段续写');
-    else if (mode === 'ref') badges.push('参考图 Ref2V');
-    if (isBf16) badges.push('BF16');
-    else if (isInt8) badges.push('INT8');
-    badges.push(isHq20 ? '20步无Turbo' : '8步Turbo');
-    return { category: 'video', categoryLabel: '视频 H3', route: mode || 'ref', badges };
+    if (h3.route === 'keyframes') badges.push('路线A·多关键帧');
+    else if (h3.route === 'continue') badges.push('路线B·尾段续写');
+    else if (h3.route === 'text') badges.push('文生视频');
+    else badges.push('参考图 Ref2V');
+    badges.push(h3.precision === 'bf16' ? 'BF16' : 'INT8');
+    badges.push(h3.tier === 'hq20' ? '20步高质' : h3.tier === 'refine8' ? '8步+1.2×精修' : '8步Turbo');
+    return {
+      category: 'video',
+      categoryLabel: '视频 H3',
+      route: h3.route === 'text' ? 'ref' : h3.route,
+      h3Meta: h3,
+      badges,
+    };
   }
   if (w?.mode === 'video_seedvr2' || id === 'video-seedvr2' || id === 'seedvr2' || id === 'supir' || id === 'esrgan') {
     return {
@@ -370,8 +441,8 @@ export function classifyWorkflow(w) {
       badges: [w?.mode === 'video_seedvr2' ? '视频精修' : '图像精修'],
     };
   }
-  if (id.includes('moss') || JSON.stringify(w?.workflow || {}).includes('moss_image')) {
-    const graphText = JSON.stringify(w?.workflow || {}).toLowerCase();
+  const graphText = JSON.stringify(w?.workflow || {}).toLowerCase();
+  if (id.includes('moss') || graphText.includes('moss_image')) {
     const isSft = graphText.includes('moss_image_sft') || (id.includes('moss') && id.includes('sft'));
     const isBase = !isSft && (graphText.includes('moss_image_base') || id === 'moss-base' || id.startsWith('moss-') || id.includes('krea2-moss'));
     const badges = [];
@@ -383,6 +454,16 @@ export function classifyWorkflow(w) {
     }
     if (!badges.length) badges.push('MOSS Image');
     return { category: 'moss', categoryLabel: 'MOSS', route: 'moss', mossVariant: isSft ? 'sft' : isBase ? 'base' : null, badges };
+  }
+  if (id.includes('anima') || graphText.includes('anima')) {
+    const badges = ['Anima'];
+    if (id.includes('seedvr2') || graphText.includes('seedvr2')) badges.push('SeedVR2');
+    return {
+      category: 'custom',
+      categoryLabel: '特色组合',
+      route: w?.mode || 'custom',
+      badges,
+    };
   }
   if (w?.builtin || id.startsWith('sdxl-') || id.startsWith('pack-')) {
     return {
@@ -398,12 +479,12 @@ export function classifyWorkflow(w) {
 export function workflowQuickSpec(w) {
   if (!w?.workflow) return '';
   const meta = classifyWorkflow(w);
-  if (meta.category !== 'moss') return '';
+  if (!['moss', 'custom'].includes(meta.category)) return '';
   const nodes = Object.values(w.workflow);
   const aura = nodes.find(n => n?.class_type === 'ModelSamplingAuraFlow')?.inputs;
   const sampler = nodes.filter(n => n?.class_type === 'KSampler').at(-1)?.inputs;
   if (!sampler) return '';
-  const latent = nodes.find(n => ['EmptyFlux2LatentImage', 'EmptyLatentImage'].includes(n?.class_type))?.inputs;
+  const latent = nodes.find(n => ['EmptyFlux2LatentImage', 'EmptySD3LatentImage', 'EmptyLatentImage'].includes(n?.class_type))?.inputs;
   const parts = [];
   if (aura?.shift != null) parts.push(`Shift ${aura.shift}`);
   if (sampler.steps != null) parts.push(`${sampler.steps}步`);
@@ -411,6 +492,244 @@ export function workflowQuickSpec(w) {
   if (sampler.sampler_name && sampler.scheduler) parts.push(`${sampler.sampler_name}/${sampler.scheduler}`);
   if (latent?.width && latent?.height) parts.push(`${latent.width}×${latent.height}`);
   return parts.join(' · ');
+}
+
+export function workflowSupportsLora(w) {
+  if (!w?.workflow) return true;
+  return Object.values(w.workflow).some(n =>
+    ['LoraLoader', 'LoraLoaderModelOnly', 'ModelSamplingAuraFlow', 'ModelSamplingSD3', 'UNETLoader', 'CheckpointLoaderSimple'].includes(
+      n?.class_type,
+    ),
+  );
+}
+
+const isCatalogModelReady = m => {
+  if (!m) return false;
+  const st = ['completed', 'failed', 'cancelled', 'interrupted', 'error'].includes(m.status)
+    ? m.status
+    : (m.stage || m.status);
+  return st === 'ready';
+};
+
+export function inspectWorkflowModels(w, models = []) {
+  const refs = new Map();
+  for (const n of Object.values(w?.workflow || {})) {
+    const i = n?.inputs || {};
+    const cls = String(n?.class_type || '');
+    const fields = [
+      ['ckpt_name', 'base'],
+      ['unet_name', 'base'],
+      ['lora_name', 'lora'],
+      ['clip_name', 'aux'],
+      ['clip_name1', 'aux'],
+      ['clip_name2', 'aux'],
+      ['clip_name3', 'aux'],
+      ['vae_name', 'aux'],
+      ['model_name', 'aux'],
+    ];
+    if (cls.startsWith('SeedVR2')) {
+      fields.push(['model', cls.includes('VAE') ? 'aux' : 'base']);
+    }
+    for (const [k, role] of fields) {
+      if (typeof i[k] === 'string' && i[k] && !refs.has(i[k])) {
+        refs.set(i[k], role);
+      }
+    }
+  }
+  if (!refs.size) return null;
+
+  let ready = 0;
+  let baseTotal = 0;
+  let baseReady = 0;
+  let loraTotal = 0;
+  let loraReady = 0;
+  let auxTotal = 0;
+  let auxReady = 0;
+  for (const [ref, role] of refs.entries()) {
+    const matched = (models || []).find(x => [x.id, x.name, x.filename, x.comfy_name].includes(ref));
+    const ok = isCatalogModelReady(matched);
+    if (ok) ready++;
+    if (role === 'base') {
+      baseTotal++;
+      if (ok) baseReady++;
+    } else if (role === 'lora') {
+      loraTotal++;
+      if (ok) loraReady++;
+    } else {
+      auxTotal++;
+      if (ok) auxReady++;
+    }
+  }
+
+  const total = refs.size;
+  const baseMissing = baseTotal - baseReady;
+  const loraMissing = loraTotal - loraReady;
+  const auxMissing = auxTotal - auxReady;
+  const missingTotal = total - ready;
+  const allReady = missingTotal === 0;
+
+  let summaryLabel;
+  let tone;
+  if (allReady) {
+    summaryLabel = `全部就绪 (${ready}/${total})`;
+    tone = 'ok';
+  } else if (baseTotal > 0 && baseMissing === 0) {
+    const missingParts = [];
+    if (loraMissing > 0) missingParts.push(`缺 ${loraMissing} LoRA`);
+    if (auxMissing > 0) missingParts.push(`缺 ${auxMissing} 组件`);
+    summaryLabel = missingParts.length ? `底模就绪 · ${missingParts.join(' / ')}` : `底模就绪 (${ready}/${total})`;
+    tone = 'info';
+  } else if (baseMissing > 0) {
+    const parts = [baseTotal > 1 ? `缺 ${baseMissing} 底模` : '缺底模'];
+    if (loraMissing > 0) parts.push(`缺 ${loraMissing} LoRA`);
+    if (auxMissing > 0) parts.push(`缺 ${auxMissing} 组件`);
+    if (parts.length === 1 && ready > 0) parts.push(`其余就绪 (${ready}/${total})`);
+    summaryLabel = parts.join(' · ');
+    tone = 'warn';
+  } else {
+    summaryLabel = `GPU 模型 ${ready}/${total}`;
+    tone = 'muted';
+  }
+
+  return {
+    ready,
+    total,
+    allReady,
+    baseTotal,
+    baseReady,
+    baseMissing,
+    loraTotal,
+    loraReady,
+    loraMissing,
+    auxTotal,
+    auxReady,
+    auxMissing,
+    summaryLabel,
+    tone,
+  };
+}
+
+export function isWorkflowReadyForFilter(w, counts, models = []) {
+  if (counts) return counts.allReady;
+  const id = String(w?.id || '').toLowerCase();
+  if (id === 'supir' || w?.requires_import) return false;
+  if (['seedvr2', 'video-seedvr2'].includes(id)) {
+    return (models || []).some(m => String(m.kind || '').toLowerCase() === 'seedvr2' && isCatalogModelReady(m));
+  }
+  if (id === 'esrgan') {
+    return (models || []).some(m => ['upscale', 'upscale_models'].includes(m.kind) && isCatalogModelReady(m));
+  }
+  return (models || []).some(m => ['checkpoint', 'checkpoints'].includes(m.kind) && isCatalogModelReady(m));
+}
+
+function extractWorkflowShape(w) {
+  const nodes = Object.values(w?.workflow || {});
+  const baseModels = [];
+  const loras = [];
+  let hasSeedvr2 = false;
+  let steps = null;
+  for (const n of nodes) {
+    const cls = String(n?.class_type || '');
+    const i = n?.inputs || {};
+    if (cls.startsWith('SeedVR2')) hasSeedvr2 = true;
+    if (['UNETLoader', 'CheckpointLoaderSimple'].includes(cls)) {
+      const ref = i.unet_name || i.ckpt_name;
+      if (ref && !baseModels.includes(ref)) baseModels.push(ref);
+    }
+    if (['LoraLoader', 'LoraLoaderModelOnly'].includes(cls) && typeof i.lora_name === 'string' && i.lora_name) {
+      loras.push({
+        name: i.lora_name,
+        strength: i.strength_model ?? i.strength ?? 0.8,
+      });
+    }
+    if (['KSampler', 'KSamplerAdvanced', 'BasicScheduler'].includes(cls) && typeof i.steps === 'number') {
+      steps = i.steps;
+    }
+  }
+  return { baseModels, loras, hasSeedvr2, steps };
+}
+
+function buildChildDiffBadges(childShape, parentShape = null) {
+  const badges = [];
+  for (const l of childShape.loras) {
+    badges.push(`+ LoRA: ${cleanModelName(l.name)} (${l.strength})`);
+  }
+  if (childShape.steps != null) {
+    if (!parentShape) {
+      badges.push(`${childShape.steps}步`);
+    } else if (parentShape.steps != null && childShape.steps !== parentShape.steps) {
+      badges.push(`${childShape.steps}步（底模 ${parentShape.steps}步）`);
+    }
+  }
+  return badges;
+}
+
+export function groupWorkflowsByBase(rows = []) {
+  const annotated = rows.map(row => ({
+    ...row,
+    shape: extractWorkflowShape(row.w),
+  }));
+
+  const buckets = new Map();
+  for (const item of annotated) {
+    const { w, meta, shape } = item;
+    if (meta.category === 'video' || w.builtin || shape.hasSeedvr2 || shape.baseModels.length !== 1) {
+      continue;
+    }
+    const key = `${meta.category}::${shape.baseModels[0].toLowerCase()}`;
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(item);
+  }
+
+  const emittedBuckets = new Set();
+  const entries = [];
+
+  for (const item of annotated) {
+    const { w, meta, shape } = item;
+    if (meta.category === 'video' || w.builtin || shape.hasSeedvr2 || shape.baseModels.length !== 1) {
+      entries.push({ type: 'single', row: item });
+      continue;
+    }
+    const key = `${meta.category}::${shape.baseModels[0].toLowerCase()}`;
+    const members = buckets.get(key) || [];
+    if (members.length < 2) {
+      entries.push({ type: 'single', row: item });
+      continue;
+    }
+    if (emittedBuckets.has(key)) continue;
+    emittedBuckets.add(key);
+
+    const parent = members.find(m => m.shape.loras.length === 0) || null;
+    if (parent) {
+      const children = members
+        .filter(m => m.w.id !== parent.w.id)
+        .map(child => ({
+          ...child,
+          diffBadges: buildChildDiffBadges(child.shape, parent.shape),
+        }));
+      entries.push({
+        type: 'group',
+        key,
+        baseModel: shape.baseModels[0],
+        parent,
+        children,
+      });
+    } else {
+      entries.push({
+        type: 'virtual-group',
+        key,
+        baseModel: shape.baseModels[0],
+        baseLabel: cleanModelName(shape.baseModels[0]),
+        categoryLabel: meta.categoryLabel,
+        children: members.map(child => ({
+          ...child,
+          diffBadges: buildChildDiffBadges(child.shape, null),
+        })),
+      });
+    }
+  }
+
+  return entries;
 }
 
 export function formatRetainedSyncProgress(item, isModel = false) {
@@ -433,4 +752,124 @@ export function formatRetainedSyncProgress(item, isModel = false) {
   const name = item.model_name || item.filename || (isModel ? item.name : '') || '';
   const summary = `断点已保留${!isModel && name ? ` · ${name}` : ''} · ${bytesText}${percent != null ? ` · ${Math.round(percent)}%` : ''} · 重试将自动续传`;
   return { name, downloaded, total, bytesText, percent, summary };
+}
+
+const SYNCING_MODEL_STAGES = new Set(['queued_sync', 'downloading', 'verifying', 'syncing']);
+
+export function collectMissingWorkflowModels(selectedWorkflow, params = {}, models = []) {
+  const specs = [];
+  const seenRefs = new Set();
+  const pushSpec = (ref, role) => {
+    if (typeof ref !== 'string') return;
+    const clean = ref.trim();
+    if (!clean || seenRefs.has(clean)) return;
+    seenRefs.add(clean);
+    specs.push({ ref: clean, role });
+  };
+
+  if (selectedWorkflow?.workflow) {
+    const paramLoras = Array.isArray(params?.loras) ? params.loras : [];
+
+    for (const n of Object.values(selectedWorkflow.workflow)) {
+      const i = n?.inputs || {};
+      const cls = String(n?.class_type || '');
+      const fields = [
+        ['unet_name', '底模'],
+        ['ckpt_name', '底模'],
+        ['clip_name', 'CLIP'],
+        ['clip_name1', 'CLIP'],
+        ['clip_name2', 'CLIP2'],
+        ['clip_name3', 'CLIP3'],
+        ['vae_name', 'VAE'],
+        ['lora_name', 'LoRA'],
+        ['model_name', cls.includes('Latent') ? 'Latent放大' : '超分'],
+      ];
+      if (cls.startsWith('SeedVR2')) {
+        fields.push(['model', cls.includes('VAE') ? 'SeedVR2 VAE' : 'SeedVR2 DiT']);
+      }
+      for (const [k, role] of fields) {
+        pushSpec(i[k], role);
+      }
+    }
+    for (const l of paramLoras) {
+      if (l && l.enabled !== false) {
+        pushSpec(l.id || l.name, 'LoRA');
+      }
+    }
+  } else {
+    const wfId = params?.workflow || params?.workflow_id || '';
+    const isSeedvr2 =
+      params?.mode === 'seedvr2' ||
+      params?.mode === 'video_seedvr2' ||
+      ['seedvr2', 'video-seedvr2'].includes(wfId);
+    if (isSeedvr2) {
+      pushSpec(params?.dit_model, 'SeedVR2 DiT');
+      pushSpec(params?.vae_model, 'SeedVR2 VAE');
+    } else {
+      pushSpec(params?.model, '底模');
+      pushSpec(params?.vae, 'VAE');
+      pushSpec(params?.controlnet, 'ControlNet');
+      for (const l of Array.isArray(params?.loras) ? params.loras : []) {
+        if (l && l.enabled !== false) {
+          pushSpec(l.id || l.name, 'LoRA');
+        }
+      }
+    }
+  }
+
+  const up = params?.upscale;
+  if (up?.enabled) {
+    if (up.mode === 'fast') {
+      pushSpec(up.model, '超分');
+    } else if (up.mode === 'ai') {
+      pushSpec(up.seedvr2?.dit_model || up.dit_model, 'SeedVR2 DiT');
+      pushSpec(up.seedvr2?.vae_model || up.vae_model, 'SeedVR2 VAE');
+    }
+  }
+
+  const missingSynced = [];
+  const unindexed = [];
+  const seenIds = new Set();
+  const seenUnindexed = new Set();
+  let readyCount = 0;
+
+  for (const { ref, role } of specs) {
+    const matched = (models || []).find(m => [m.id, m.name, m.filename, m.comfy_name].includes(ref));
+    if (!matched) {
+      if (!seenUnindexed.has(ref)) {
+        seenUnindexed.add(ref);
+        unindexed.push({ filename: ref, name: cleanModelName(ref), role });
+      }
+      continue;
+    }
+    const stage = ['completed', 'failed', 'cancelled', 'interrupted', 'error'].includes(matched.status)
+      ? matched.status
+      : (matched.stage || matched.status || 'drive');
+    if (stage === 'ready') {
+      readyCount++;
+      continue;
+    }
+    if (matched.id && !seenIds.has(matched.id)) {
+      seenIds.add(matched.id);
+      missingSynced.push({
+        id: matched.id,
+        name: cleanModelName(matched.name || matched.filename || ref),
+        filename: matched.filename || ref,
+        role,
+        size: matched.size,
+        stage,
+        downloaded_bytes: matched.downloaded_bytes,
+        total_bytes: matched.total_bytes,
+        download_progress: matched.download_progress,
+        isSyncing: SYNCING_MODEL_STAGES.has(stage),
+      });
+    }
+  }
+
+  return {
+    missingSynced,
+    unindexed,
+    readyCount,
+    totalCount: specs.length,
+  };
 }

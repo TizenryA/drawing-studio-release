@@ -35,7 +35,7 @@ initial = db.get('settings', 'main')
 if not initial:
     private = DATA / 'admin-password'
     password = os.environ.get('DRAWING_PASSWORD') or secrets.token_urlsafe(18)
-    private.write_text(password)
+    private.write_text(password, encoding='utf-8')
     private.chmod(0o600)
     db.save('settings', {'id': 'main', 'password_hash': password_hash(password), 'theme': 'system', 'mode': 'temporary', 'comfy_workers': 1, 'idle_minutes': 60, 'drive_root_name': 'DrawingStudio', 'prune_local_after_archive': True})
 auth = Auth(db)
@@ -218,7 +218,7 @@ async def lifespan(app):
         task.cancel()
 
 
-app = FastAPI(title='Drawing Studio', version='1.0.47', lifespan=lifespan)
+app = FastAPI(title='Drawing Studio', version='1.0.48', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -256,7 +256,7 @@ async def runtime_error(request, exc):
 
 @app.get('/api/health')
 async def health():
-    return {'ok': True, 'version': '1.0.47'}
+    return {'ok': True, 'version': '1.0.48'}
 
 
 @app.get('/api/auth/status')
@@ -649,6 +649,8 @@ async def start_runtime(request: Request):
             account_id = normalize_colab_account_id(raw_account)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
+    raw_high_ram = body.get('high_ram')
+    high_ram = bool(raw_high_ram) if raw_high_ram is not None else None
     policy_kwargs = {
         'gpu_strategy': body.get('gpu_strategy', 'single'),
         'fallback_gpus': body.get('fallback_gpus'),
@@ -656,6 +658,7 @@ async def start_runtime(request: Request):
         'auto_retry': body.get('auto_retry'),
         'max_retries': body.get('max_retries'),
         'retry_interval': body.get('retry_interval'),
+        'high_ram': high_ram,
     }
     try:
         accepted = runtime.reserve_start(gpu, mode, account_id=account_id, **policy_kwargs)
@@ -663,10 +666,15 @@ async def start_runtime(request: Request):
         raise HTTPException(400, str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from None
+    settings_patch = {}
     if account_id is not None and account_id != (settings().get('active_colab_account') or 'default'):
-        db.save('settings', {'id': 'main', 'active_colab_account': account_id})
+        settings_patch['active_colab_account'] = account_id
         runtime._quota = None
         runtime._quota_checked = 0.0
+    if high_ram is not None and bool(settings().get('high_ram')) != high_ram:
+        settings_patch['high_ram'] = high_ram
+    if settings_patch:
+        db.save('settings', {'id': 'main', **settings_patch})
     _reset_gpu_model_states(reason='runtime_starting', new_endpoint='')
     spawn(runtime.start(gpu, mode, reserved=True, account_id=account_id, **policy_kwargs))
     return accepted

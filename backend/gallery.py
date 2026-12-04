@@ -430,7 +430,7 @@ class Gallery:
                 'drive_file_id': file_id,
                 'drive_parent_id': parent,
             }
-            metadata_path.write_text(json.dumps(metadata_payload, ensure_ascii=False, indent=2))
+            metadata_path.write_text(json.dumps(metadata_payload, ensure_ascii=False, indent=2), encoding='utf-8')
             metadata_id = latest.get('metadata_file_id')
             if not metadata_id:
                 metadata_result = await self.drive.upload(str(metadata_path), parent, latest['id'] + '.json')

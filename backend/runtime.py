@@ -238,7 +238,7 @@ def private_json(path: Path, value):
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(fd, 'w') as stream:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             json.dump(value, stream, ensure_ascii=False)
             stream.flush()
             os.fsync(stream.fileno())
@@ -325,7 +325,7 @@ class OAuth:
     def credential(self, account_id: str | None = None):
         target = self.path_for(account_id) if (self.purpose == 'colab' and account_id is not None) else self.path
         try:
-            result = json.loads(target.read_text())
+            result = json.loads(target.read_text(encoding='utf-8'))
             if not isinstance(result, dict):
                 raise ValueError()
             return result
@@ -378,7 +378,7 @@ class Runtime:
         self.oauth = OAuth(settings, 'colab')
         self.path = Path(os.environ.get('DRAWING_DATA', str(ROOT / 'data'))) / 'runtime.json'
         try:
-            self.handle = json.loads(self.path.read_text())
+            self.handle = json.loads(self.path.read_text(encoding='utf-8'))
         except FileNotFoundError:
             self.handle = {'state': 'off'}
         except (OSError, ValueError):
@@ -446,7 +446,7 @@ class Runtime:
                     'stop_reason', 'stop_trigger', 'disconnected_at', 'error', 'actual_gpu',
                     'memory_used', 'memory_total', 'message', 'gpu_strategy', 'candidate_gpus',
                     'min_vram_gb', 'retry_attempt', 'retry_max', 'retry_interval',
-                    'next_retry_at', 'current_target_gpu',
+                    'next_retry_at', 'current_target_gpu', 'high_ram',
                 )},
                 'colab_account': h.get('colab_account') or self.oauth.active_account_id,
                 'active_colab_account': self.oauth.active_account_id,
@@ -603,12 +603,14 @@ class Runtime:
         auto_retry=None,
         max_retries=None,
         retry_interval=None,
+        high_ram: bool | None = None,
     ):
         # Persist acceptance before scheduling any network-bound work. No await:
         # concurrent HTTP submissions cannot both reserve the same runtime.
         if self.lifecycle_lock.locked() or self.handle.get('endpoint') or self.handle.get('state') in _ACTIVE_RUNTIME_STATES:
             raise AdapterError('机器正在运行、启动或待协调，禁止重复申请')
         aid = normalize_colab_account_id(account_id) if account_id is not None else self.oauth.active_account_id
+        effective_high_ram = bool(self.settings().get('high_ram')) if high_ram is None else bool(high_ram)
         policy = normalize_start_policy(
             gpu,
             gpu_strategy=gpu_strategy,
@@ -625,6 +627,7 @@ class Runtime:
             'gpu': policy['gpu'],
             'mode': mode,
             'colab_account': aid,
+            'high_ram': effective_high_ram,
             'gpu_strategy': policy['gpu_strategy'],
             'candidate_gpus': policy['candidate_gpus'],
             'min_vram_gb': policy['min_vram_gb'],
@@ -660,6 +663,7 @@ class Runtime:
         auto_retry=None,
         max_retries=None,
         retry_interval=None,
+        high_ram: bool | None = None,
     ):
         if not reserved:
             self.reserve_start(
@@ -672,6 +676,7 @@ class Runtime:
                 auto_retry=auto_retry,
                 max_retries=max_retries,
                 retry_interval=retry_interval,
+                high_ram=high_ram,
             )
         async with self.lifecycle_lock:
             self._starting_task = asyncio.current_task()
@@ -731,7 +736,10 @@ class Runtime:
                     params = {'nbh': request_id.replace('-', '_').ljust(44, '.')}
                     if target_gpu != 'CPU':
                         params.update(variant='GPU', accelerator=target_gpu)
-                    if self.settings().get('high_ram') and target_gpu not in {'L4', 'V5E1', 'V6E1'}:
+                    use_high_ram = self.handle.get('high_ram')
+                    if use_high_ram is None:
+                        use_high_ram = bool(self.settings().get('high_ram'))
+                    if use_high_ram and target_gpu not in {'L4', 'V5E1', 'V6E1'}:
                         params['shape'] = 'hm'
                     self._save(
                         gpu=target_gpu,
@@ -845,7 +853,7 @@ class Runtime:
                         account_id=aid,
                     )
                 await self._event('bootstrapping', '运行时已分配，安装完整ComfyUI')
-                code = (ROOT / 'colab' / 'bootstrap.py').read_text()
+                code = (ROOT / 'colab' / 'bootstrap.py').read_text(encoding='utf-8')
                 config = {'cpu': target_gpu == 'CPU', 'comfy_ref': self.settings().get('comfy_ref', 'master'),
                           'custom_nodes': self.settings().get('custom_nodes', []),
                           'comfy_workers': int(self.settings().get('comfy_workers', 1))}
@@ -1258,7 +1266,7 @@ class Runtime:
     async def restart_comfy(self):
         async with self.lifecycle_lock:
             await self._event('bootstrapping', '重启ComfyUI进程，保留GPU及模型')
-            code = (ROOT / 'colab' / 'bootstrap.py').read_text()
+            code = (ROOT / 'colab' / 'bootstrap.py').read_text(encoding='utf-8')
             try:
                 workers = max(1, min(2, int(self.settings().get('comfy_workers', 1))))
             except (TypeError, ValueError):

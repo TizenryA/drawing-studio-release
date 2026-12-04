@@ -1,10 +1,10 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
-  Plus, X, Play, Shuffle, Save, Upload, Maximize2, Clock, FileText, Brush,
+  Plus, X, Play, Shuffle, Save, Upload, Download, Maximize2, Clock, FileText, Brush,
   Image as ImageIcon, Film, Sparkles, SlidersHorizontal, Cpu, Layers, ChevronRight, RotateCcw, LayoutGrid,
 } from 'lucide-react';
 import { api, list, post, upload, enc } from '../api';
-import { Button, IconButton, Field, NumberField, Section, Fold, ErrorBox, Cover, Status, TaskStatus, TaskProgress, taskStage, stateNames } from '../ui';
+import { Button, IconButton, Field, NumberField, Section, Fold, ErrorBox, Cover, Status, Modal, TaskStatus, TaskProgress, isTaskActive, taskStage, formatSize, stateNames } from '../ui';
 import { LoraPicker, WorkflowPicker, ModelPicker, UpscaleModal, baseUpscale, PromptParserModal } from '../components/Pickers';
 import SeedVR2Panel from '../components/SeedVR2Panel';
 import {
@@ -16,7 +16,19 @@ import {
 import MossLayoutModal from '../components/MossLayoutModal';
 import { MaskEditorModal } from '../components/MaskEditor';
 import KeyframeGrid from '../components/KeyframeGrid';
-import { workflowParams, validTasks, taskTitle, taskTypeBadge, cleanModelName, classifyWorkflow } from '../taskData';
+import {
+  workflowParams,
+  validTasks,
+  taskTitle,
+  taskTypeBadge,
+  cleanModelName,
+  classifyWorkflow,
+  h3VariantMeta,
+  findH3Workflow,
+  getH3Availability,
+  workflowSupportsLora,
+  collectMissingWorkflowModels,
+} from '../taskData';
 import { defaultParams } from '../defaultParams';
 import { containsMixedPrompt, parsePromptText } from '../promptParser';
 import {
@@ -51,7 +63,7 @@ import { setLoraStrength, removeLora } from '../loraSelection';
 
 export { defaultParams };
 
-export default function Draw({ params: p, setParams, models, presets, workflows, tasks, runtime, galleryProjects, refreshProjects, submit, refresh, errors, setNotice, navigate }) {
+export default function Draw({ params: p, setParams, models, presets, workflows, tasks, runtime, galleryProjects, refreshProjects, submit, refresh, errors, setNotice, navigate, pendingAutoGen, setPendingAutoGen, cancelPendingAutoGen }) {
   const [loraOpen, setLoraOpen] = useState(false);
   const [workflowPickerOpen, setWorkflowPickerOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
@@ -72,6 +84,9 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
   const [galleryVideos, setGalleryVideos] = useState([]);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
+  const [preSyncModal, setPreSyncModal] = useState(null);
+  const [autoSubmitAfterSync, setAutoSubmitAfterSync] = useState(true);
+  const [syncingBatch, setSyncingBatch] = useState(false);
 
   const closeLora = useCallback(() => setLoraOpen(false), []);
   const closeWorkflowPicker = useCallback(() => setWorkflowPickerOpen(false), []);
@@ -253,13 +268,13 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
     }
   };
 
-  const switchH3Variant = (targetRoute, targetPrecision = null) => {
-    const curPrec = (selectedWorkflow?.id || '').includes('bf16') ? 'bf16' : 'int8';
-    const prec = targetPrecision || curPrec;
-    const match =
-      workflows.find(w => h3Mode(w) === targetRoute && w.id.includes(prec) && !w.id.includes('hq20')) ||
-      workflows.find(w => h3Mode(w) === targetRoute && w.id.includes(prec)) ||
-      workflows.find(w => h3Mode(w) === targetRoute);
+  const switchH3Variant = ({ route = h3Route, precision = h3Precision, tier = h3Tier } = {}) => {
+    const match = findH3Workflow(workflows, {
+      route,
+      precision,
+      tier,
+      currentId: selectedWorkflow?.id,
+    });
     if (match && match.id !== selectedWorkflow?.id) loadWorkflowById(match.id);
   };
 
@@ -277,14 +292,14 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
     }
   };
 
-  const generate = async () => {
+  const executeSubmit = async submissionPayload => {
     if (uploadLock.current || uploading || busy) return;
     setBusy(true);
     setError('');
     try {
-      await submit({ ...p, loras: p.loras.map(l => ({ ...l })), upscale: { ...p.upscale } });
-      if (p.prompt) {
-        const next = [p.prompt, ...history.filter(h => h !== p.prompt)].slice(0, 30);
+      await submit(submissionPayload);
+      if (submissionPayload.prompt) {
+        const next = [submissionPayload.prompt, ...history.filter(h => h !== submissionPayload.prompt)].slice(0, 30);
         setHistory(next);
         localStorage.setItem('studio-prompts', JSON.stringify(next));
       }
@@ -292,6 +307,54 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
       setError(e.message);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const generate = async () => {
+    if (uploadLock.current || uploading || busy) return;
+    const submissionPayload = { ...p, loras: p.loras.map(l => ({ ...l })), upscale: { ...p.upscale } };
+    const depCheck = collectMissingWorkflowModels(selectedWorkflow, submissionPayload, models);
+    if (runtime?.state === 'ready' && (depCheck.missingSynced.length > 0 || depCheck.unindexed.length > 0)) {
+      setPreSyncModal({
+        ...depCheck,
+        payload: submissionPayload,
+        title: selectedWorkflow?.name || cleanModelName(currentModel?.name || p.model) || '当前生成任务',
+      });
+      return;
+    }
+    await executeSubmit(submissionPayload);
+  };
+
+  const triggerPreSync = async ({ missingSynced, unindexed = [], payload, title, goModels = false, allowAutoGen = false }) => {
+    if (syncingBatch || !missingSynced.length) return;
+    setSyncingBatch(true);
+    setError('');
+    try {
+      const toStart = missingSynced.filter(m => !m.isSyncing).map(m => m.id);
+      if (toStart.length > 0) {
+        await post('/api/models/sync-batch', { ids: toStart });
+      }
+      await refresh(['models']);
+      if (allowAutoGen && autoSubmitAfterSync && unindexed.length === 0) {
+        setPendingAutoGen?.({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          modelIds: missingSynced.map(m => m.id),
+          payload,
+          title,
+        });
+        setNotice(`已加入同步队列 ${missingSynced.length} 个模型，就绪后将自动提交生图`);
+      } else {
+        setNotice(`已将 ${missingSynced.length} 个缺失模型加入同步队列`);
+      }
+      setPreSyncModal(null);
+      if (goModels) {
+        navigate('models');
+        requestAnimationFrame(() => window.scrollTo({ top: 0 }));
+      }
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSyncingBatch(false);
     }
   };
 
@@ -383,11 +446,11 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
   const setVideoSize = (w, h) => setParams(o => ({ ...o, width: w, height: h }));
 
   const loraNodes = hasCustomWorkflow ? Object.values(selectedWorkflow.workflow || {}).filter(n => ['LoraLoader', 'LoraLoaderModelOnly'].includes(n.class_type)) : [];
-  const frozenLora = hasCustomWorkflow && loraNodes.length === 0;
+  const frozenLora = hasCustomWorkflow && !workflowSupportsLora(selectedWorkflow);
   const frozenGraph = hasCustomWorkflow;
   const activeLoras = p.loras.filter(l => l.enabled !== false);
   const activeTasks = validTasks(tasks)
-    .filter(t => ['queued', 'running'].includes(t.status))
+    .filter(isTaskActive)
     .sort((a, b) => (a.status === 'running' ? 0 : 1) - (b.status === 'running' ? 0 : 1));
   const currentModel = models.find(m => m.id === p.model || m.filename === p.model || m.name === p.model || m.comfy_name === p.model);
 
@@ -426,9 +489,15 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
       })
     : [];
   const unindexedBuiltinModels = builtinModelRefs.filter(r => !r.indexed);
+  const currentDepCheck = collectMissingWorkflowModels(selectedWorkflow, p, models);
 
   const wfMeta = selectedWorkflow ? classifyWorkflow(selectedWorkflow) : null;
-  const isBf16Selected = (selectedWorkflow?.id || '').includes('bf16');
+  const h3Meta = h3VariantMeta(selectedWorkflow);
+  const h3Route = h3Meta?.route || videoMode || 'keyframes';
+  const h3Precision = h3Meta?.precision || 'int8';
+  const h3Tier = h3Meta?.tier || 'fast8';
+  const h3Avail = getH3Availability(workflows, h3Route, h3Precision);
+  const isBf16Selected = h3Precision === 'bf16';
   const mossVariant = detectMossVariant(selectedWorkflow, p, models);
   const isMossBaseModel = !selectedWorkflow && mossVariant !== null;
   const hasAuraFlowShift = workflowHasShift(selectedWorkflow) || isMossBaseModel || (p.shift !== undefined && p.shift !== '');
@@ -521,6 +590,23 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
         </button>
       </div>
 
+      {pendingAutoGen && (
+        <div className="autogen-banner row between wrap" role="status" style={{ gap: '8px', marginBottom: '12px' }}>
+          <span className="small">
+            <strong>等待前置模型同步完成后自动生成：</strong>
+            {pendingAutoGen.title}（已就绪{' '}
+            {pendingAutoGen.modelIds.filter(id => taskStage(models.find(m => m.id === id)) === 'ready').length}/
+            {pendingAutoGen.modelIds.length}）
+          </span>
+          <div className="row" style={{ gap: '6px' }}>
+            <Button className="mini-btn" onClick={() => navigate('models')}>查看同步队列</Button>
+            {cancelPendingAutoGen && (
+              <Button className="mini-btn" onClick={cancelPendingAutoGen}>取消自动提交</Button>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="draw-layout">
         <div className="stack">
           {/* Workflow Selector Card */}
@@ -576,7 +662,7 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
               </div>
             )}
 
-            {/* Quick H3 route & precision toggles when in Video scene */}
+            {/* Quick H3 route, precision & tier toggles when in Video scene */}
             {scene === 'video' && (
               <div className="stack" style={{ gap: '8px', marginTop: '12px' }}>
                 <div className="chips">
@@ -584,21 +670,55 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
                     ['keyframes', '路线A · 多关键帧'],
                     ['continue', '路线B · 尾段续写'],
                     ['ref', '参考图 Ref2V'],
+                    ...(h3Avail.routes.has('text') ? [['text', '文生视频']] : []),
                   ].map(([r, label]) => (
-                    <button key={r} type="button" className={videoMode === r ? 'selected' : ''} onClick={() => switchH3Variant(r)}>
+                    <button key={r} type="button" className={h3Route === r ? 'selected' : ''} onClick={() => switchH3Variant({ route: r })}>
                       {label}
                     </button>
                   ))}
                 </div>
                 <div className="row between wrap" style={{ gap: '8px' }}>
                   <div className="chips">
-                    <button type="button" className={!isBf16Selected ? 'selected' : ''} onClick={() => switchH3Variant(videoMode || 'keyframes', 'int8')}>
+                    <button
+                      type="button"
+                      className={!isBf16Selected ? 'selected' : ''}
+                      disabled={!h3Avail.precisions.has('int8')}
+                      title={!h3Avail.precisions.has('int8') ? '当前路线暂不支持 INT8 精度' : undefined}
+                      onClick={() => switchH3Variant({ precision: 'int8' })}
+                    >
                       INT8 极速（21GB）
                     </button>
-                    <button type="button" className={isBf16Selected ? 'selected' : ''} onClick={() => switchH3Variant(videoMode || 'keyframes', 'bf16')}>
+                    <button
+                      type="button"
+                      className={isBf16Selected ? 'selected' : ''}
+                      disabled={!h3Avail.precisions.has('bf16')}
+                      title={!h3Avail.precisions.has('bf16') ? '当前路线暂不支持 BF16 精度' : undefined}
+                      onClick={() => switchH3Variant({ precision: 'bf16' })}
+                    >
                       BF16 原精（66GB）
                     </button>
                   </div>
+                </div>
+                <div className="chips">
+                  {[
+                    ['fast8', '8步极速'],
+                    ['hq20', '20步高质'],
+                    ['refine8', '8步+1.2×精修'],
+                  ].map(([tKey, label]) => {
+                    const supported = h3Avail.tiers.has(tKey);
+                    return (
+                      <button
+                        key={tKey}
+                        type="button"
+                        className={h3Tier === tKey ? 'selected' : ''}
+                        disabled={!supported}
+                        title={!supported ? '当前路线暂不支持该档位' : undefined}
+                        onClick={() => switchH3Variant({ tier: tKey })}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -728,6 +848,26 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
                       </div>
                       <Button className="mini-btn" style={{ marginTop: '6px' }} onClick={() => navigate('models')}>
                         前往模型库扫描
+                      </Button>
+                    </div>
+                  )}
+                  {currentDepCheck.missingSynced.length > 0 && runtime?.state === 'ready' && (
+                    <div className="row wrap" style={{ gap: '8px', alignItems: 'center' }}>
+                      <Button
+                        className="mini-btn"
+                        disabled={syncingBatch}
+                        onClick={() =>
+                          triggerPreSync({
+                            ...currentDepCheck,
+                            payload: { ...p, loras: p.loras.map(l => ({ ...l })), upscale: { ...p.upscale } },
+                            title: selectedWorkflow?.name || '当前工作流',
+                            goModels: true,
+                            allowAutoGen: false,
+                          })
+                        }
+                      >
+                        <Download size={13} />
+                        {syncingBatch ? '入队中…' : `一键预同步缺失模型 (${currentDepCheck.missingSynced.length})`}
                       </Button>
                     </div>
                   )}
@@ -1546,6 +1686,94 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
             setNotice(`已应用 MOSS 坐标排版 JSON（${nextW}×${nextH}）`);
           }}
         />
+      )}
+      {preSyncModal && (
+        <Modal title="工作流所需模型尚未全部就绪" onClose={() => !syncingBatch && setPreSyncModal(null)}>
+          <div className="stack">
+            <p className="muted small">
+              当前工作流「<strong>{preSyncModal.title}</strong>」依赖 {preSyncModal.totalCount} 个模型（已就绪 {preSyncModal.readyCount} 个）。直接提交生图将在任务内串行等待；建议先统一送入「模型」页同步队列下载：
+            </p>
+            {preSyncModal.missingSynced.length > 0 && (
+              <div className="presync-list">
+                {preSyncModal.missingSynced.map(m => (
+                  <div key={m.id} className="presync-row">
+                    <div className="row between" style={{ gap: '8px', alignItems: 'center' }}>
+                      <span className="row grow" style={{ gap: '6px', minWidth: 0 }}>
+                        <span className="pill tone-muted">{m.role}</span>
+                        <strong className="truncate">{m.name}</strong>
+                      </span>
+                      <span className="row" style={{ gap: '6px', flexShrink: 0 }}>
+                        {m.size != null && <small className="muted">{formatSize(m.size)}</small>}
+                        <TaskStatus task={{ stage: m.stage, status: m.stage }} model />
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {preSyncModal.unindexed.length > 0 && (
+              <div className="res-vram-warn" role="status">
+                <div>
+                  以下 {preSyncModal.unindexed.length} 个模型尚未在 Google Drive 索引中：
+                  {preSyncModal.unindexed.map(u => `${u.role}「${u.filename}」`).join('、')}。
+                  如 GPU 未预装，请先上传至 Drive 对应目录并「扫描新模型」。
+                </div>
+              </div>
+            )}
+            {preSyncModal.missingSynced.length > 0 && preSyncModal.unindexed.length === 0 && (
+              <label className="row" style={{ gap: '8px', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={autoSubmitAfterSync}
+                  onChange={e => setAutoSubmitAfterSync(e.target.checked)}
+                />
+                <span className="small">全部模型同步就绪后自动提交本次生图</span>
+              </label>
+            )}
+            <ErrorBox error={error} />
+            <div className="row wrap" style={{ gap: '8px', justifyContent: 'flex-end' }}>
+              <Button
+                disabled={syncingBatch}
+                onClick={() => {
+                  const payload = preSyncModal.payload;
+                  setPreSyncModal(null);
+                  executeSubmit(payload);
+                }}
+              >
+                跳过预检，直接提交任务
+              </Button>
+              {preSyncModal.unindexed.length > 0 && (
+                <Button
+                  disabled={syncingBatch}
+                  onClick={() => {
+                    setPreSyncModal(null);
+                    navigate('models');
+                  }}
+                >
+                  前往模型库扫描
+                </Button>
+              )}
+              {preSyncModal.missingSynced.length > 0 && (
+                <>
+                  <Button
+                    disabled={syncingBatch}
+                    onClick={() => triggerPreSync({ ...preSyncModal, goModels: false, allowAutoGen: autoSubmitAfterSync })}
+                  >
+                    {syncingBatch ? '入队中…' : '后台同步（留在本页）'}
+                  </Button>
+                  <Button
+                    primary
+                    disabled={syncingBatch}
+                    onClick={() => triggerPreSync({ ...preSyncModal, goModels: true, allowAutoGen: autoSubmitAfterSync })}
+                  >
+                    <Download size={15} />
+                    {syncingBatch ? '正在入队…' : `一键同步所需模型 (${preSyncModal.missingSynced.length})`}
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+        </Modal>
       )}
     </>
   );

@@ -123,7 +123,7 @@ def run(_d, entry):
                     check()
                     h.update(chunk)
             return h.hexdigest()
-        _cached = _p.exists() and _marker.exists() and _json.loads(_marker.read_text()) == _fingerprint
+        _cached = _p.exists() and _marker.exists() and _json.loads(_marker.read_text(encoding='utf-8')) == _fingerprint
         if not _cached:
             _partmeta = _part.with_name(_part.name+'.json')
             _base_url = _d.get('download_url') or ('https://www.googleapis.com/drive/v3/files/'+str(_d['file_id']))
@@ -135,7 +135,7 @@ def run(_d, entry):
             _meta_obj = None
             if _partmeta.exists():
                 try:
-                    _meta_obj = _json.loads(_partmeta.read_text())
+                    _meta_obj = _json.loads(_partmeta.read_text(encoding='utf-8'))
                 except Exception:
                     _meta_obj = None
             _segmented_done = False
@@ -182,7 +182,7 @@ def run(_d, entry):
                         _tmp_meta.write_text(_json.dumps({
                             'version': 2, 'fingerprint': _fingerprint, 'mode': 'segmented',
                             'segment_size': _seg_size, 'total_size': _total_size, 'completed': _done_ids
-                        }))
+                        }), encoding='utf-8')
                         _tmp_meta.replace(_partmeta)
                 _save_meta()
                 update(stage='downloading', downloaded_bytes=_completed_bytes[0], total_bytes=_total_size)
@@ -282,7 +282,7 @@ def run(_d, entry):
                             _wf.close()
                     if _fallback_single.is_set():
                         _part.unlink(missing_ok=True)
-                        _partmeta.write_text(_json.dumps(_fingerprint))
+                        _partmeta.write_text(_json.dumps(_fingerprint), encoding='utf-8')
                     else:
                         _segmented_done = True
                 else:
@@ -291,7 +291,7 @@ def run(_d, entry):
                 _legacy_valid = (_meta_obj == _fingerprint)
                 if not _legacy_valid:
                     _part.unlink(missing_ok=True)
-                _partmeta.write_text(_json.dumps(_fingerprint))
+                _partmeta.write_text(_json.dumps(_fingerprint), encoding='utf-8')
                 _written = _part.stat().st_size if _part.exists() else 0
                 update(stage='downloading', downloaded_bytes=_written)
                 for _attempt in range(4):
@@ -343,7 +343,7 @@ def run(_d, entry):
                 raise RuntimeError('Drive模型校验和不符')
             check()
             _part.replace(_p)
-            _marker.write_text(_json.dumps(_fingerprint))
+            _marker.write_text(_json.dumps(_fingerprint), encoding='utf-8')
             _partmeta.unlink(missing_ok=True)
         check()
         update(stage='ready', downloaded_bytes=_p.stat().st_size, result={'path':_d['relative'],'cached':_cached})
@@ -357,43 +357,198 @@ def run(_d, entry):
         if '_headers' in locals(): _headers.clear()
 '''
 
+SYNC_SUBPROCESS_BOOTSTRAP = '''
+import json as _json, os as _os, sys as _sys, threading as _threading, time as _time
+from pathlib import Path as _Path
+
+_raw_payload = _sys.stdin.buffer.read().decode('utf-8')
+_d = _json.loads(_raw_payload)
+_status_file = _Path(_d.pop('status_file'))
+_lease_file = _Path(_d.pop('lease_file'))
+_cancel_file = _Path(_d.pop('cancel_file'))
+_worker_source = _d.pop('worker_source')
+_start_wall = _time.time()
+
+class _CancelFlag:
+    def __init__(self):
+        self._ev = _threading.Event()
+    def set(self):
+        self._ev.set()
+    def is_set(self):
+        return self._ev.is_set() or _cancel_file.exists()
+
+_last_flush = [0.0]
+def _flush_status(force=False):
+    _now = _time.monotonic()
+    if not force and (_now - _last_flush[0]) < 0.25:
+        return
+    _last_flush[0] = _now
+    _tmp = _status_file.with_name(_status_file.name + '.' + str(_os.getpid()) + '.tmp')
+    try:
+        _tmp.write_text(_json.dumps(dict(entry['progress']), ensure_ascii=False), encoding='utf-8')
+        _tmp.replace(_status_file)
+    except Exception:
+        pass
+
+class _ProgressDict(dict):
+    def update(self, *args, **kwargs):
+        _old_stage = self.get('stage')
+        _old_err = self.get('error')
+        _old_res = self.get('result')
+        super().update(*args, **kwargs)
+        _force = (
+            self.get('stage') != _old_stage
+            or self.get('error') != _old_err
+            or self.get('result') != _old_res
+        )
+        _flush_status(force=_force)
+
+_cancel_obj = _CancelFlag()
+entry = {
+    'id': _d['job_id'],
+    'cancel': _cancel_obj,
+    'lock': _threading.Lock(),
+    'lease': _time.monotonic(),
+    'progress': _ProgressDict(_d.pop('initial_progress')),
+}
+_flush_status(force=True)
+
+_stop_watch = _threading.Event()
+def _watch_control():
+    while not _stop_watch.is_set():
+        try:
+            if _cancel_file.exists():
+                _cancel_obj.set()
+            if _lease_file.exists():
+                _raw_ts = _lease_file.read_text(encoding='utf-8').strip()
+                _lease_wall = float(_raw_ts) if _raw_ts else _lease_file.stat().st_mtime
+            else:
+                _lease_wall = _start_wall
+            _age = max(0.0, _time.time() - _lease_wall)
+            if _age <= 420:
+                entry['lease'] = _time.monotonic() - _age
+        except Exception:
+            pass
+        _stop_watch.wait(0.5)
+
+_wt = _threading.Thread(target=_watch_control, daemon=True)
+_wt.start()
+try:
+    _ns = {}
+    exec(_worker_source, _ns)
+    _ns['run'](_d, entry)
+except Exception as _exc:
+    with entry['lock']:
+        entry['progress'].update(stage='error', error='GPU模型同步子进程失败（' + type(_exc).__name__ + '），保留已有.part供重试')
+finally:
+    _d.pop('token', None)
+    _stop_watch.set()
+    with entry['lock']:
+        _flush_status(force=True)
+'''
+
 SYNC_CONTROL = '''
-import base64, json, threading, time
+import base64, json, os, subprocess, sys, tempfile, time
+from pathlib import Path
 d = json.loads(base64.b64decode(_payload))
 if time.time() > d['expires_at']:
     raise RuntimeError('模型同步控制请求已过期，未重放操作')
+
+_state_dir = Path(tempfile.gettempdir()) / 'drawing_sync_jobs'
+_state_dir.mkdir(parents=True, exist_ok=True)
+if os.name != 'nt':
+    try:
+        _state_dir.chmod(0o700)
+    except OSError:
+        pass
+
+def _touch_lease(entry):
+    try:
+        entry['lease_file'].write_text(str(time.time()), encoding='utf-8')
+    except OSError:
+        pass
+
+def _read_snapshot(entry):
+    rc = entry['proc'].poll()
+    sf = entry['status_file']
+    if sf.exists():
+        try:
+            data = json.loads(sf.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                entry['last_progress'] = data
+        except Exception:
+            pass
+    snap = dict(entry['last_progress'])
+    if rc is not None and snap.get('stage') in ('preparing', 'downloading', 'verifying'):
+        snap['stage'] = 'error'
+        snap['error'] = f'模型同步子进程异常退出（code={rc}），保留已有.part供重试'
+        entry['last_progress'] = dict(snap)
+    if rc is not None and snap.get('stage') in ('ready', 'error', 'cancelled'):
+        for f in (entry['lease_file'], entry['cancel_file']):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return snap
+
 entry = _jobs.get(d['path'])
 if d.get('action') == 'start':
     fingerprint = {k:d.get(k) for k in ('file_id','size','modified_at','md5')}
-    if entry and entry['thread'].is_alive():
-        # Keep the existing writer, including a cancellation still in flight.
+    if entry and entry['proc'].poll() is None:
+        # Idempotently attach to an already-running subprocess on retry.
         if entry['fingerprint'] != fingerprint:
             raise RuntimeError('该模型路径有未结束的下载，请等待结束后重试')
     else:
-        entry = {'id':d['job_id'], 'fingerprint':fingerprint, 'cancel':threading.Event(),
-                 'lock':threading.Lock(), 'lease':time.monotonic(),
-                 'progress':{'stage':'preparing','filename':d['relative'].rsplit('/',1)[-1],
-                             'downloaded_bytes':0,'total_bytes':int(d.get('size') or 0),'error':None}}
-        namespace = {}
-        exec(WORKER_SOURCE, namespace)
-        entry['thread'] = threading.Thread(target=namespace['run'],args=(d,entry),daemon=True, name='drawing-model-'+entry['id'])
+        jid = d['job_id']
+        init_prog = {'stage':'preparing','filename':d['relative'].rsplit('/',1)[-1],
+                     'downloaded_bytes':0,'total_bytes':int(d.get('size') or 0),'error':None}
+        status_file = _state_dir / f'status_{jid}.json'
+        lease_file = _state_dir / f'lease_{jid}.txt'
+        cancel_file = _state_dir / f'cancel_{jid}.flag'
+        for stale in (status_file, cancel_file):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+        lease_file.write_text(str(time.time()), encoding='utf-8')
+        status_file.write_text(json.dumps(init_prog, ensure_ascii=False), encoding='utf-8')
+        child_payload = dict(d)
+        child_payload['status_file'] = str(status_file)
+        child_payload['lease_file'] = str(lease_file)
+        child_payload['cancel_file'] = str(cancel_file)
+        child_payload['worker_source'] = WORKER_SOURCE
+        child_payload['initial_progress'] = init_prog
+        popen_kw = {'stdin': subprocess.PIPE, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL}
+        if os.name != 'nt':
+            popen_kw['start_new_session'] = True
+        proc = subprocess.Popen([sys.executable, '-u', '-c', RUNNER_SOURCE], **popen_kw)
+        proc.stdin.write(json.dumps(child_payload).encode('utf-8'))
+        proc.stdin.close()
+        child_payload.pop('token', None)
+        entry = {'id': jid, 'fingerprint': fingerprint, 'proc': proc, 'pid': proc.pid,
+                 'status_file': status_file, 'lease_file': lease_file, 'cancel_file': cancel_file,
+                 'last_progress': init_prog}
         _jobs[d['path']] = entry
-        entry['thread'].start()
 elif not entry or entry['id'] != d['job_id']:
     raise RuntimeError('GPU模型下载job丢失，未确认同步完成')
+
 if d.get('action') == 'cancel':
-    entry['cancel'].set()
+    try:
+        entry['cancel_file'].write_text('1', encoding='utf-8')
+    except OSError:
+        pass
 else:
-    entry['lease'] = time.monotonic()
-with entry['lock']:
-    snapshot = dict(entry['progress'])
+    _touch_lease(entry)
+
+snapshot = _read_snapshot(entry)
 snapshot['job_id'] = entry['id']
+snapshot['pid'] = entry.get('pid')
 total = snapshot['total_bytes']
 snapshot['download_progress'] = min(1.0, snapshot['downloaded_bytes']/total) if total else None
 print('DRAWING_RESULT:'+json.dumps(snapshot))
 '''
 
-SYNC_CODE = 'exec(' + repr(SYNC_CONTROL.replace('WORKER_SOURCE', repr(SYNC_WORKER))) + ", {'_jobs':globals().setdefault('_drawing_model_jobs',{}), '_payload':PAYLOAD})"
+SYNC_CODE = 'exec(' + repr(SYNC_CONTROL.replace('WORKER_SOURCE', repr(SYNC_WORKER)).replace('RUNNER_SOURCE', repr(SYNC_SUBPROCESS_BOOTSTRAP))) + ", {'_jobs':globals().setdefault('_drawing_model_jobs',{}), '_payload':PAYLOAD})"
 
 
 ACTIVE_PORTS_CODE = '''
@@ -483,7 +638,8 @@ class Comfy:
         self.execution_sockets = {}
         self.execution_ports = {}
         self.sync_poll_interval = 2.0
-        self.sync_poll_max_timeouts = 4
+        self.sync_poll_max_timeouts = 6
+        self.sync_start_max_timeouts = 3
 
     async def _run(self, source, payload, timeout=120, *, interrupt_on_timeout=True):
         encoded = base64.b64encode(jsonlib.dumps(payload).encode()).decode()
@@ -756,9 +912,33 @@ class Comfy:
                 except TimeoutError:
                     raise SyncPollTimeoutError('模型同步控制通道超时，未中断内核；远端结果未确认') from None
             try:
-                snapshot = await command({**control, 'action': 'start', 'file_id': ident,
-                    'relative': relative, 'size': int(meta.get('size') or 0), 'modified_at': meta.get('modifiedTime'),
-                    'md5': meta.get('md5Checksum'), 'token': await drive.access_token()})
+                start_timeouts = 0
+                while True:
+                    if self.runtime.handle.get('endpoint') != endpoint:
+                        raise AdapterError('GPU实例已改变，模型同步结果未确认')
+                    try:
+                        snapshot = await command({
+                            **control,
+                            'action': 'start',
+                            'file_id': ident,
+                            'relative': relative,
+                            'size': int(meta.get('size') or 0),
+                            'modified_at': meta.get('modifiedTime'),
+                            'md5': meta.get('md5Checksum'),
+                            'token': await drive.access_token(),
+                        })
+                        break
+                    except SyncPollTimeoutError as exc:
+                        start_timeouts += 1
+                        if self.runtime.handle.get('endpoint') != endpoint:
+                            raise AdapterError('GPU实例已改变，模型同步结果未确认') from None
+                        log.warning(
+                            'Model sync start timeout %d/%d for %s: %s',
+                            start_timeouts, self.sync_start_max_timeouts, relative, exc,
+                        )
+                        if start_timeouts >= self.sync_start_max_timeouts:
+                            raise
+                        await asyncio.sleep(min(5.0, max(0.0, float(self.sync_poll_interval)) * start_timeouts))
                 control['job_id'] = snapshot['job_id']
                 consecutive_poll_timeouts = 0
                 while True:

@@ -26,6 +26,7 @@ const GPU_HINTS = {
 };
 
 const DEFAULT_FALLBACK_ORDER = ['G4', 'H100', 'A100', 'L4', 'T4'];
+const HIGH_RAM_UNSUPPORTED_GPUS = new Set(['L4', 'V5E1', 'V6E1']);
 
 export default function Machine({ runtime, runtimeError, runtimeAction, settings, tasks, models = [], workflows = [], refresh, openSettings }) {
   const [gpus, setGpus] = useState([]);
@@ -33,6 +34,7 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
   const [gpu, setGpu] = useState('');
   const [mode, setMode] = useState(settings.mode || 'temporary');
   const [colabAccount, setColabAccount] = useState(runtime?.colab_account || settings?.active_colab_account || 'default');
+  const [highRam, setHighRam] = useState(() => Boolean(runtime?.high_ram ?? settings?.high_ram));
   const [switchingAccount, setSwitchingAccount] = useState(false);
   const [gpuStrategy, setGpuStrategy] = useState('single');
   const [fallbackGpus, setFallbackGpus] = useState(['G4', 'H100', 'A100', 'L4']);
@@ -137,6 +139,15 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
     showMemory,
     memoryPercent,
   } = getMachineViewState(runtime, runtimeError);
+
+  useEffect(() => {
+    if (!active && settings?.high_ram !== undefined) {
+      setHighRam(Boolean(settings.high_ram));
+    }
+  }, [settings?.high_ram, active]);
+
+  const selectedGpuUpper = String(gpu || '').toUpperCase();
+  const highRamSupported = !selectedGpuUpper || !HIGH_RAM_UNSUPPORTED_GPUS.has(selectedGpuUpper);
 
   useEffect(() => {
     if (!isWaitingCapacity) return undefined;
@@ -246,13 +257,19 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
               </span>
             </div>
             <div className="kpi-card">
-              <small>{isDisconnected ? '本次累计运行' : '运行时长'}</small>
+              <small>{isDisconnected ? '断连前运行时长' : '运行时长'}</small>
               <strong>
                 {runtime?.uptime != null && runtime.uptime > 0
                   ? `${Math.floor(runtime.uptime / 3600)} 小时 ${Math.floor((runtime.uptime % 3600) / 60)} 分钟`
                   : '未运行'}
               </strong>
-              <span>{isDisconnected ? '已断开，停止计费' : ((active && runtime?.mode ? runtime.mode : settings.mode) || 'temporary') === 'temporary' ? `空闲 ${settings.idle_minutes ?? 60} 分自动关机` : '持久模式'}</span>
+              <span>
+                {isDisconnected
+                  ? '本地隧道已断开（远端可能仍在运行计费：点刷新可重连继续用，若不用请确认停机）'
+                  : ((active && runtime?.mode ? runtime.mode : settings.mode) || 'temporary') === 'temporary'
+                    ? `空闲 ${settings.idle_minutes ?? 60} 分自动关机`
+                    : '持久模式'}
+              </span>
             </div>
             <div className="kpi-card">
               <small>任务队列</small>
@@ -320,6 +337,35 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
                 );
               })}
             </select>
+          </Field>
+
+          <Field
+            label="系统高内存（High-RAM）"
+            hint={
+              highRamSupported
+                ? 'Colab T4 / A100 等机型开启后系统内存最高可达 51 GB（CU 费率基本一致），可明显减少大模型与视频工作流 OOM。'
+                : `${selectedGpuUpper} 机型已固定配备高内存规格，无需额外开关。`
+            }
+          >
+            <label
+              className="row"
+              style={{
+                gap: '8px',
+                cursor: !highRamSupported || (active && !isUnknown) ? 'not-allowed' : 'pointer',
+                minHeight: '36px',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={highRamSupported ? highRam : true}
+                disabled={!highRamSupported || (active && !isUnknown)}
+                onChange={e => setHighRam(e.target.checked)}
+              />
+              <span>
+                启用高内存（High-RAM）
+                {!highRamSupported ? `（${selectedGpuUpper} 默认已包含）` : ''}
+              </span>
+            </label>
           </Field>
 
           <div className="mode-options">
@@ -465,6 +511,7 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
                     auto_retry: Boolean(autoRetry),
                     max_retries: autoRetry ? Math.max(1, Number(maxRetries) || 20) : 0,
                     retry_interval: Math.max(15, Number(retryInterval) || 30),
+                    high_ram: highRamSupported ? Boolean(highRam) : false,
                   })
                 }
                 disabled={!canStart || !gpu || !!busy || switchingAccount}

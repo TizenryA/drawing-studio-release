@@ -18,7 +18,9 @@ export function getMachineViewState(runtime, runtimeError) {
   } else if (uncertain) {
     statusSubtitle = '正在获取机器状态，请稍候…';
   } else if (isDisconnected) {
-    statusSubtitle = runtime?.error || 'Colab 运行时连接已中断，请复位状态后重新开机';
+    statusSubtitle =
+      runtime?.error ||
+      '本地隧道已断开（远端实例可能仍在运行计费：点「刷新额度」尝试重连，若不再使用请确认停机后再复位）';
   } else if (isWaitingCapacity) {
     statusSubtitle = runtime?.message || '暂无空闲算力，正在自动排队抢卡…';
   } else {

@@ -451,13 +451,15 @@ export async function demoApi(rawPath, options = {}) {
         ? body.fallback_gpus
         : [nextGpu];
       const nextAccount = body.account_id || state.settings.active_colab_account || 'default';
-      state.settings = { ...state.settings, active_colab_account: nextAccount };
+      const nextHighRam = body.high_ram !== undefined ? Boolean(body.high_ram) : Boolean(state.settings.high_ram);
+      state.settings = { ...state.settings, active_colab_account: nextAccount, high_ram: nextHighRam };
       state.runtime = {
         ...state.runtime,
         state: 'ready',
         gpu: nextGpu,
         actual_gpu: gpuMeta?.name || `NVIDIA ${nextGpu}`,
         mode: body.mode || state.runtime.mode || 'temporary',
+        high_ram: nextHighRam,
         colab_account: nextAccount,
         active_colab_account: nextAccount,
         gpu_strategy: body.gpu_strategy || 'single',

@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
 
-VERSION="1.0.47"
+VERSION="1.0.48"
 VENV_DIR="$PROJECT_DIR/.venv"
 DEPS_STAMP="$VENV_DIR/.deps-termux-${VERSION}"
 INSTALL_WIDGET=0

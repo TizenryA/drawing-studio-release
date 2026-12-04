@@ -1,9 +1,9 @@
-# Drawing Studio (`v1.0.47`)
+# Drawing Studio (`v1.0.48`)
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
 [![Live Preview](https://img.shields.io/badge/Demo-%E5%9C%A8%E7%BA%BF%E5%89%8D%E7%AB%AF%E9%A2%84%E8%A7%88-0ea5e9.svg)](https://tizenrya.github.io/drawing-studio-release/)
 
-> **[在线交互前端预览（GitHub Pages Demo）](https://tizenrya.github.io/drawing-studio-release/)** — 纯浏览器本地状态模拟，无需部署后端或 GPU 即可直接体验 5 大工作台页面、38 个内置/公开工作流、MOSS 可视化坐标排版器与图库交互。
+> **[在线交互前端预览（GitHub Pages Demo）](https://tizenrya.github.io/drawing-studio-release/)** — 纯浏览器本地状态模拟，无需部署后端或 GPU 即可直接体验 5 大工作台页面、39 个内置/公开工作流、MOSS 可视化坐标排版器与图库交互。
 
 **把 Google Colab 按需 GPU、Google Drive 持久化存储与完整 ComfyUI 节点引擎，装进一台轻量 VPS 的个人 AI 影像创作工作台。**
 
@@ -186,13 +186,13 @@ drawing.example.com {
 
 ### 4. 一键导入预置公开工作流
 
-登录界面后，在 **设置 → API 密钥** 中创建一个 `ds-...` 密钥，运行 [ops/import_workflows.py](./ops/import_workflows.py) 即可将仓库自带的 30 个公开工作流写入服务端 `data/workflows/`：
+登录界面后，在 **设置 → API 密钥** 中创建一个 `ds-...` 密钥，运行 [ops/import_workflows.py](./ops/import_workflows.py) 即可将仓库自带的 31 个公开工作流写入服务端 `data/workflows/`：
 
 ```bash
 export DRAW_BASE="http://127.0.0.1:8790"
 export DRAW_API_KEY="ds-your-api-key"
 
-# 预览即将导入的 30 个公开工作流
+# 预览即将导入的 31 个公开工作流
 python3 ops/import_workflows.py --dry-run
 
 # 批量导入
@@ -201,21 +201,21 @@ python3 ops/import_workflows.py
 
 ### 5. Android 手机端部署（一体化独立 APK / Termux 一键脚本 / PWA）
 
-- **方案 A · 一体化全栈 Android APK（`drawing-studio-1.0.47-android.apk`，推荐，开箱即用免 Termux）**：
-  - 安装打开即可在手机本地运行完整的 Python 3.12 + FastAPI + SQLite 控制面与 React 前端，并内置全部 **30 个预置公开工作流**，登录页支持 **一键填入本机初始密码**。
+- **方案 A · 一体化全栈 Android APK（`drawing-studio-1.0.48-android.apk`，推荐，开箱即用免 Termux）**：
+  - 安装打开即可在手机本地运行完整的 Python 3.12 + FastAPI + SQLite 控制面与 React 前端，并内置全部 **31 个预置公开工作流**，登录页支持 **一键填入本机初始密码**。
   - 原生集成 Android 前台保活服务（`StudioServerService`）、`MediaStore.Downloads/DrawingStudio/` 原图与批量 ZIP 下载、`MediaMetadataRetriever` 视频封面与抽帧、系统浏览器 Google OAuth 跳转，以及「切换运行模式 / 服务器」（可随时改为连接远程 Termux / Docker / VPS）。工程源码见 [android/](./android/README.md)。
 - **方案 B · Termux 一行命令一键运行（免 Rust 秒装依赖）**：
   ```bash
   curl -fsSL https://raw.githubusercontent.com/TizenryA/drawing-studio-release/main/ops/termux-oneclick.sh | bash
   ```
-  或下载 Release 中的 `drawing-studio-1.0.47-android-termux.zip` 解压后，直接执行根目录的 `bash run-termux.sh`（内含详细说明文件 `TERMUX-使用说明.txt`），同样支持 `--lan` 局域网共享与 Termux:Widget 桌面图标，完整排障见 [ops/README-TERMUX.md](./ops/README-TERMUX.md)。
+  或下载 Release 中的 `drawing-studio-1.0.48-android-termux.zip` 解压后，直接执行根目录的 `bash run-termux.sh`（内含详细说明文件 `TERMUX-使用说明.txt`），同样支持 `--lan` 局域网共享与 Termux:Widget 桌面图标，完整排障见 [ops/README-TERMUX.md](./ops/README-TERMUX.md)。
 - **方案 C · PWA 添加到主屏幕**：浏览器访问任意部署实例均提供 `manifest.webmanifest` 与桌面图标，支持 Chrome / Safari 一键 **添加到主屏幕** 独立窗口运行。
 
 ---
 
 ## 预置工作流与公开模型来源
 
-本版本内置 **8 个代码原生工作流**，并在 [workflows/](./workflows/) 目录提供 **30 个开箱即用的公开模型工作流**（已完全剔除个人私有 LoRA，均可直接从 HuggingFace / Civitai 获取对应权重）。
+本版本内置 **8 个代码原生工作流**，并在 [workflows/](./workflows/) 目录提供 **31 个开箱即用的公开模型工作流**（已完全剔除个人私有 LoRA，均可直接从 HuggingFace / Civitai 获取对应权重）。
 
 ### 工作流清单
 
@@ -224,7 +224,7 @@ python3 ops/import_workflows.py
 | **代码内置基础工作流** | 8 | `sdxl-txt2img` / `sdxl-img2img` / `sdxl-inpaint` / `sdxl-hires` / `esrgan` / `seedvr2` / `video-seedvr2` / `supir` | 自动识别 SDXL Checkpoint 与 MOSS UNET 分支；支持 ESRGAN 与 SeedVR2 单图/视频精修 |
 | **MOSS Image & 双采** | 3 | `moss-base` / `moss-sft` / `krea2-moss-dual` | 纯净 MOSS Base (BF16)、MOSS SFT (INT8)、Krea2 Turbo + MOSS Base 双采，可在面板自由叠加公开 LoRA |
 | **MOSS Civitai 风格** | 6 | `moss-civitai-3415950` / `3426609` / `3430983` / `3433283` / `3436193` / `3441491` | Oblivion CGI、3D Character Render、2.5D/3D、Blender 3D V2 等公开 MOSS 风格工作流 |
-| **Anima / Illustrious 组合** | 5 | `pack-anima-seedvr2` / `pack-illustrious-seedvr2` / `hsr-style-1852115` / `3066017` / `3069004` | Anima / Illustrious 出图及自动串联 SeedVR2 精修（含 Civitai 公开画风工作流） |
+| **Anima / Illustrious 系列** | 6 | `anima-base` / `pack-anima-seedvr2` / `pack-illustrious-seedvr2` / `hsr-style-1852115` / `3066017` / `3069004` | 新增 `anima-base` 纯净基础文生图预设（支持自由叠加任意 Anima LoRA），以及串联 SeedVR2 精修与 Civitai 公开画风 |
 | **MiniMax H3 视频全套** | 16 | `h3-fl2va-keyframes-*` (4) / `h3-fl2va-continue-*` (4) / `h3-studio-*-mystic-v5*` (6) / `h3-full-mystic-v5-*` (2) | 覆盖路线 A 多关键帧、路线 B 尾段续写、参考图与文生视频；均提供 BF16 全量与 INT8 轻量、8 步 Turbo 与 20 步高画质 |
 
 ### Google Drive 模型目录规划（`DrawingStudio/models/`）
@@ -232,7 +232,7 @@ python3 ops/import_workflows.py
 | Drive 子目录 | 对应核心权重示例 | 公开来源 |
 | :--- | :--- | :--- |
 | `diffusion_models/` | `moss_image_base_bf16.safetensors` / `moss_image_sft_int8_convrot.safetensors` | OpenMOSS / Comfy-Org |
-| `diffusion_models/` | `krea2_turbo_fp8.safetensors` / `animayume_v05.safetensors` | HuggingFace |
+| `diffusion_models/` | `krea2_turbo_fp8.safetensors` / `anima-base-v1.0.safetensors` / `animayume_v05.safetensors` | HuggingFace |
 | `diffusion_models/` | `minimax_h3_fl2va_bf16.safetensors` / `minimax_h3_fl2va_pruned_int8_convrot.safetensors`<br>`minimax_h3_ref2va_bf16.safetensors` / `minimax_h3_ref2va_pruned_int8_convrot.safetensors` | `Comfy-Org/MiniMax-H3` |
 | `checkpoints/` | `wai_illustrious_sdxl_v17.safetensors` / `sd_xl_base_1.0.safetensors` | Civitai / HuggingFace |
 | `text_encoders/` | `qwen3.5_9b_int8_convrot.safetensors` / `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` / `qwen3vl_4b_fp8_scaled.safetensors` / `qwen_3_06b_base.safetensors` | HuggingFace |
@@ -242,6 +242,17 @@ python3 ops/import_workflows.py
 | `seedvr2/` | `seedvr2_ema_7b_sharp_fp16.safetensors` / `seedvr2_ema_7b_sharp_fp8_e4m3fn_mixed_block35_fp16.safetensors`<br>`seedvr2_ema_3b_fp16.safetensors` / `seedvr2_ema_3b_fp8_e4m3fn.safetensors` / `ema_vae_fp16.safetensors` | `numz/SeedVR2_comfyUI` / `AInVFX/SeedVR2_comfyUI` |
 | `latent_upscale_models/` | `minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors` | HuggingFace |
 | `vfi_models/` | `rife49.pth` | `Fannovel16/ComfyUI-Frame-Interpolation` |
+
+---
+
+### 本地 Coding Agent 快速接入（Antigravity / Claude Code 等）
+
+1. 在网页端右上角打开 **设置 → API 密钥**，输入名称并点击创建，复制生成的 `ds-...` 密钥。
+2. 将本地服务地址（如 `http://127.0.0.1:7860` 或 `http://127.0.0.1:8790`）与 `ds-...` Bearer Key 提供给你的 Coding Agent，即可直接调用：
+   - **OpenAI 兼容生图**：`POST /v1/images/generations`、`POST /v1/images/edits`
+   - **原生异步工作流 & 队列**：`GET /api/workflows`、`POST /api/tasks`、`GET /api/tasks/{id}`、`GET /api/events`（SSE）
+   - **大模型文本工作台（LLM Studio）**：`POST /v1/chat/completions`、`GET /v1/models`
+3. 外部 Agent 提交的任务与网页工作台共享同一队列与 Drive 图库；生成期间页面右下角/顶栏会实时显示全局悬浮进度条，完成后自动归档入库。
 
 ---
 

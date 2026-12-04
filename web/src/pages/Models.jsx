@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { Search, Star, Download, Cloud, RefreshCw, ArrowUpRight, Pencil, Trash2, HardDrive, Upload, X, CheckSquare, ChevronDown, ChevronUp } from 'lucide-react';
 import { api, post, patch, remove, enc } from '../api';
-import { Button, IconButton, Field, NumberField, Cover, Empty, ErrorBox, Modal, TaskStatus, TaskProgress, taskStage, words, formatSize, Fold } from '../ui';
+import { Button, IconButton, Field, NumberField, Cover, Empty, ErrorBox, Modal, Status, TaskStatus, TaskProgress, taskStage, words, formatSize, Fold } from '../ui';
 
 const kinds = [
   ['all', '全部'],
@@ -38,7 +38,7 @@ const kindMap = {
 const kindOf = m => kindMap[m.kind] || m.kind || 'other';
 const isSyncingStage = stage => ['queued_sync', 'downloading', 'verifying', 'syncing'].includes(stage);
 
-export default function Models({ models, settings, workflows, onUse, refresh, error, setNotice }) {
+export default function Models({ models, settings, workflows, onUse, refresh, error, setNotice, pendingAutoGen, cancelPendingAutoGen }) {
   const [kind, setKind] = useState('all');
   const [q, setQ] = useState('');
   const [favorite, setFavorite] = useState(false);
@@ -104,7 +104,16 @@ export default function Models({ models, settings, workflows, onUse, refresh, er
   };
 
   const tags = useMemo(() => [...new Set(models.flatMap(m => words(m.tags)))], [models]);
-  const syncingModels = useMemo(() => models.filter(m => isSyncingStage(taskStage(m))), [models]);
+  const syncingModels = useMemo(
+    () =>
+      models
+        .filter(m => isSyncingStage(taskStage(m)))
+        .sort((a, b) => {
+          const rank = item => (['downloading', 'verifying', 'syncing'].includes(taskStage(item)) ? 0 : 1);
+          return rank(a) - rank(b);
+        }),
+    [models],
+  );
   const filtered = useMemo(
     () =>
       models.filter(
@@ -176,6 +185,22 @@ export default function Models({ models, settings, workflows, onUse, refresh, er
         </div>
       </div>
 
+      {pendingAutoGen && (
+        <div className="autogen-banner row between wrap" role="status" style={{ gap: '8px' }}>
+          <span className="small">
+            <strong>同步完成后将自动生成：</strong>
+            {pendingAutoGen.title}（已就绪{' '}
+            {pendingAutoGen.modelIds.filter(id => taskStage(models.find(m => m.id === id)) === 'ready').length}/
+            {pendingAutoGen.modelIds.length}）
+          </span>
+          {cancelPendingAutoGen && (
+            <Button className="mini-btn" onClick={cancelPendingAutoGen}>
+              取消自动提交
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Active concurrent sync queue panel (collapsible + scrollable) */}
       {syncingModels.length > 0 && (() => {
         const activeDownloads = syncingModels.filter(m => ['downloading', 'verifying', 'syncing'].includes(taskStage(m)));
@@ -189,7 +214,7 @@ export default function Models({ models, settings, workflows, onUse, refresh, er
               <div className="row wrap" style={{ gap: '6px', alignItems: 'center' }}>
                 <strong>同步队列（共 {syncingModels.length} 项）</strong>
                 <span className="muted small">
-                  下载中 {activeDownloads.length} · 排队 {queuedCount}
+                  下载中 {activeDownloads.length} · 待下载 / 排队 {queuedCount}
                 </span>
               </div>
               {!autoExpand && (
@@ -219,7 +244,7 @@ export default function Models({ models, settings, workflows, onUse, refresh, er
                   <div className="row between" style={{ gap: '8px' }}>
                     <span className="truncate"><strong>{m.name}</strong></span>
                     <div className="row" style={{ gap: '6px', flexShrink: 0 }}>
-                      <TaskStatus task={m} model />
+                      {taskStage(m) === 'queued_sync' ? <Status state="queued_sync" label="待下载 / 排队中" /> : <TaskStatus task={m} model />}
                       <Button className="mini-btn" onClick={() => modelAction(m.id, () => post(`/api/models/${enc(m.id)}/sync/cancel`))}>
                         <X size={13} />
                         取消

@@ -268,7 +268,7 @@ class Drive:
         marker = partial.with_name(partial.name + '.json')
         fingerprint = {k: meta.get(k) for k in ('id', 'size', 'modifiedTime', 'md5Checksum')}
         try:
-            previous = json.loads(marker.read_text())
+            previous = json.loads(marker.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             previous = None
         if previous != fingerprint:
