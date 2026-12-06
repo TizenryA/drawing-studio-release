@@ -2,31 +2,25 @@ import React, { useState, useEffect } from 'react';
 import { Cpu, Power, ArrowUpRight, RefreshCw, Check, Terminal, RotateCcw, Coins } from 'lucide-react';
 import { api, list, post, enc } from '../api';
 import { Button, ErrorBox, Field, Section, Status, Fold, TaskStatus, TaskProgress, isTaskActive } from '../ui';
-import { getMachineViewState } from '../machineState';
+import {
+  getMachineViewState,
+  HIGH_RAM_FIXED_GPUS,
+  isHighRamToggleableGpu,
+  effectiveGpuVramGb,
+} from '../machineState';
 import { taskTitle, taskTypeBadge, taskCostDisplay, formatCu } from '../taskData';
 
-const GPU_VRAM_GB = {
-  G4: 96,
-  H100: 80,
-  A100_80GB: 80,
-  A100: 40,
-  L4: 24,
-  V100: 16,
-  T4: 16,
-};
-
 const GPU_HINTS = {
-  G4: '96 GB 显存 · 视频与精修首推',
-  H100: '80 GB 显存 · 旗舰算力',
-  A100_80GB: '80 GB 显存 · 超大容量',
-  A100: '40 GB 显存 · 均衡高速',
-  L4: '24 GB 显存 · 轻量高性价比',
+  G4: '96 GB 显存 · 177 GB 内存 · 视频与精修首推',
+  H100: '80 GB 显存 · 230 GB 内存 · 旗舰算力',
+  A100_80GB: '80 GB 显存 · 167 GB 内存 · 超大容量',
+  A100: '40 GB 显存（高内存升至 80 GB） · 均衡高速',
+  L4: '24 GB 显存 · 53 GB 内存 · 轻量高性价比',
   V100: '16 GB 显存 · 经典高速',
-  T4: '16 GB 显存 · 入门测试',
+  T4: '16 GB 显存 · 13 / 51 GB 内存 · 入门测试',
 };
 
 const DEFAULT_FALLBACK_ORDER = ['G4', 'H100', 'A100', 'L4', 'T4'];
-const HIGH_RAM_UNSUPPORTED_GPUS = new Set(['L4', 'V5E1', 'V6E1']);
 
 export default function Machine({ runtime, runtimeError, runtimeAction, settings, tasks, models = [], workflows = [], refresh, openSettings }) {
   const [gpus, setGpus] = useState([]);
@@ -147,7 +141,23 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
   }, [settings?.high_ram, active]);
 
   const selectedGpuUpper = String(gpu || '').toUpperCase();
-  const highRamSupported = !selectedGpuUpper || !HIGH_RAM_UNSUPPORTED_GPUS.has(selectedGpuUpper);
+  const highRamSupported = gpuStrategy === 'fallback'
+    ? [gpu, ...fallbackGpus].filter(Boolean).some(id => isHighRamToggleableGpu(id))
+    : isHighRamToggleableGpu(selectedGpuUpper);
+  const fixedHighRamHint = {
+    G4: 'G4 机型已固定配备高内存规格（约 177 GB 内存 / 96 GB 显存），无需额外开关。',
+    L4: 'L4 机型已固定配备高内存规格（约 53 GB 内存 / 22.5 GB 显存），无需额外开关。',
+    H100: 'H100 机型已固定配备高内存规格（约 230 GB 内存 / 80 GB 显存），无需额外开关。',
+  };
+  const highRamHint = !highRamSupported
+    ? (gpuStrategy === 'fallback'
+        ? '当前候选序列中的机型均已固定配备高内存规格，无需额外开关。'
+        : (fixedHighRamHint[selectedGpuUpper] || `${selectedGpuUpper} 机型已固定配备高内存规格，无需额外开关。`))
+    : (gpuStrategy === 'single' && selectedGpuUpper === 'A100'
+        ? 'A100 开启高内存后升级为 80 GB 显存 + 167 GB 系统内存（约 13.1 CU/h）；标准模式为 40 GB 显存 + 83.5 GB 内存（约 9.6 CU/h）。'
+        : gpuStrategy === 'single' && selectedGpuUpper === 'T4'
+          ? 'T4 开启高内存后系统内存由 12.7 GB 提升至 51 GB（费率均约 1.32 CU/h，显存约 15 GB），可明显减少大模型 OOM。'
+          : 'T4 开启高内存可达 51 GB 系统内存（费率不变），A100 开启高内存可升级为 80 GB 显存 + 167 GB 内存；L4 / G4 / H100 为固定高内存规格。');
 
   useEffect(() => {
     if (!isWaitingCapacity) return undefined;
@@ -158,7 +168,7 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
 
   const gpuVram = id => {
     const found = gpus.find(g => g.id === id);
-    return GPU_VRAM_GB[id] ?? found?.memory ?? 0;
+    return effectiveGpuVramGb(id, highRamSupported && highRam, found?.memory);
   };
   const allGpuIds = (gpus.length ? gpus.map(g => g.id).filter(Boolean) : DEFAULT_FALLBACK_ORDER);
   const effectiveFallbackGpus = [gpu, ...fallbackGpus.filter(id => id && id !== gpu)]
@@ -341,11 +351,7 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
 
           <Field
             label="系统高内存（High-RAM）"
-            hint={
-              highRamSupported
-                ? 'Colab T4 / A100 等机型开启后系统内存最高可达 51 GB（CU 费率基本一致），可明显减少大模型与视频工作流 OOM。'
-                : `${selectedGpuUpper} 机型已固定配备高内存规格，无需额外开关。`
-            }
+            hint={highRamHint}
           >
             <label
               className="row"
@@ -363,7 +369,9 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
               />
               <span>
                 启用高内存（High-RAM）
-                {!highRamSupported ? `（${selectedGpuUpper} 默认已包含）` : ''}
+                {!highRamSupported
+                  ? (gpuStrategy === 'fallback' ? '（候选机型均默认包含）' : `（${selectedGpuUpper} 默认已包含）`)
+                  : ''}
               </span>
             </label>
           </Field>
@@ -420,7 +428,7 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
                     <option value={16}>≥ 16 GB（T4 / V100 及以上）</option>
                     <option value={24}>≥ 24 GB（L4 / A100 / H100 / G4）</option>
                     <option value={40}>≥ 40 GB（A100 / H100 / G4）</option>
-                    <option value={80}>≥ 80 GB（H100 / A100_80GB / G4）</option>
+                    <option value={80}>≥ 80 GB（G4 / H100 / A100 高内存）</option>
                   </select>
                 </Field>
                 <Field label="候选 GPU 序列" hint={`当前轮询顺序：${effectiveFallbackGpus.join(' → ') || gpu || '—'}`}>
@@ -511,7 +519,7 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
                     auto_retry: Boolean(autoRetry),
                     max_retries: autoRetry ? Math.max(1, Number(maxRetries) || 20) : 0,
                     retry_interval: Math.max(15, Number(retryInterval) || 30),
-                    high_ram: highRamSupported ? Boolean(highRam) : false,
+                    high_ram: highRamSupported ? Boolean(highRam) : undefined,
                   })
                 }
                 disabled={!canStart || !gpu || !!busy || switchingAccount}

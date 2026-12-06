@@ -16,21 +16,29 @@ Write-Host "[Drawing Studio] 项目目录: $RepoRoot" -ForegroundColor Cyan
 $PyExe = $null
 $PyPrefixArgs = @()
 if (Get-Command "py" -ErrorAction SilentlyContinue) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
         $ver = & py -3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}'); assert sys.version_info >= (3,10)" 2>$null
         if ($LASTEXITCODE -eq 0) {
             $PyExe = "py"
             $PyPrefixArgs = @("-3")
         }
-    } catch {}
+    } catch {} finally {
+        $ErrorActionPreference = $prevEap
+    }
 }
 if (-not $PyExe -and (Get-Command "python" -ErrorAction SilentlyContinue)) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
         & python -c "import sys; assert sys.version_info >= (3,10)" 2>$null
         if ($LASTEXITCODE -eq 0) {
             $PyExe = "python"
         }
-    } catch {}
+    } catch {} finally {
+        $ErrorActionPreference = $prevEap
+    }
 }
 if (-not $PyExe) {
     Write-Host "[ERROR] 未检测到 Python 3.10+。请先从 https://www.python.org/downloads/windows/ 安装并勾选 Add Python to PATH。" -ForegroundColor Red
@@ -47,20 +55,41 @@ $VenvDir = Join-Path $RepoRoot ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 if (-not (Test-Path $VenvPython)) {
     Write-Host "[Drawing Studio] 首次运行，正在创建虚拟环境 .venv ..." -ForegroundColor Cyan
-    & $PyExe @PyPrefixArgs -m venv $VenvDir
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPython)) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $PyExe @PyPrefixArgs -m venv $VenvDir
+        $venvExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($venvExit -ne 0 -or -not (Test-Path $VenvPython)) {
         Write-Host "[ERROR] 创建 .venv 失败，请检查 Python 安装。" -ForegroundColor Red
         exit 1
     }
 }
 
 # Check core dependency (uvicorn + fastapi + httpx)
-& $VenvPython -c "import uvicorn, fastapi, httpx" 2>$null
-if ($LASTEXITCODE -ne 0) {
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & $VenvPython -c "import uvicorn, fastapi, httpx" 2>$null
+    $depExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+if ($depExit -ne 0) {
     Write-Host "[Drawing Studio] 正在安装 backend 依赖 (requirements.txt) ..." -ForegroundColor Cyan
-    & $VenvPython -m pip install --upgrade pip
-    & $VenvPython -m pip install -r (Join-Path $RepoRoot "requirements.txt")
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $VenvPython -m pip install --upgrade pip
+        & $VenvPython -m pip install -r (Join-Path $RepoRoot "requirements.txt")
+        $pipExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($pipExit -ne 0) {
         Write-Host "[ERROR] 依赖安装失败，请检查网络/代理或错误信息。" -ForegroundColor Red
         exit 1
     }
@@ -112,5 +141,6 @@ if (-not $NoBrowser) {
     } -ArgumentList $HealthUrl, $Url, $PwFile | Out-Null
 }
 
+$ErrorActionPreference = "Continue"
 & $VenvPython -m uvicorn backend.main:app --host $BindHost --port $Port
 exit $LASTEXITCODE

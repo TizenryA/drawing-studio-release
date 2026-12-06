@@ -13,8 +13,14 @@ import {
   groupWorkflowsByBase,
   workflowSupportsLora,
   collectMissingWorkflowModels,
+  sortModelsReadyFirst,
 } from './taskData.js';
-import { getMachineViewState } from './machineState.js';
+import {
+  getMachineViewState,
+  HIGH_RAM_FIXED_GPUS,
+  isHighRamToggleableGpu,
+  effectiveGpuVramGb,
+} from './machineState.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -243,4 +249,42 @@ test('Issue #3 follow-up: collectMissingWorkflowModels detects missing & unindex
 
   const modelsJsx = fs.readFileSync(path.join(ROOT, 'web/src/pages/Models.jsx'), 'utf8');
   assert.match(modelsJsx, /待下载 \/ 排队/);
+});
+
+test('Issues #3/#7/#8 follow-ups: ready models pinned first, G4 high-RAM fixed & A100 80GB VRAM, workflow sync button', () => {
+  const mixed = [
+    { id: 'd1', name: 'Drive 1', status: 'drive' },
+    { id: 'q1', name: 'Queued 1', status: 'queued_sync' },
+    { id: 'r1', name: 'Ready 1', status: 'ready' },
+    { id: 'dl1', name: 'Downloading 1', stage: 'downloading', status: 'syncing' },
+    { id: 'e1', name: 'Error 1', status: 'error' },
+    { id: 'r2', name: 'Ready 2', stage: 'ready', status: 'ready' },
+  ];
+  const sorted = sortModelsReadyFirst(mixed);
+  assert.deepEqual(
+    sorted.map(m => m.id),
+    ['r1', 'r2', 'dl1', 'q1', 'd1', 'e1'],
+  );
+
+  assert.equal(HIGH_RAM_FIXED_GPUS.has('G4'), true);
+  assert.equal(HIGH_RAM_FIXED_GPUS.has('L4'), true);
+  assert.equal(HIGH_RAM_FIXED_GPUS.has('H100'), true);
+  assert.equal(isHighRamToggleableGpu('G4'), false);
+  assert.equal(isHighRamToggleableGpu('L4'), false);
+  assert.equal(isHighRamToggleableGpu('H100'), false);
+  assert.equal(isHighRamToggleableGpu('A100'), true);
+  assert.equal(isHighRamToggleableGpu('T4'), true);
+
+  assert.equal(effectiveGpuVramGb('A100', true), 80);
+  assert.equal(effectiveGpuVramGb('A100', false), 40);
+  assert.equal(effectiveGpuVramGb('G4', true), 96);
+
+  const machineJsx = fs.readFileSync(path.join(ROOT, 'web/src/pages/Machine.jsx'), 'utf8');
+  assert.match(machineJsx, /effectiveGpuVramGb/);
+  assert.match(machineJsx, /80 GB 显存/);
+  assert.match(machineJsx, /G4 机型已固定配备高内存规格/);
+
+  const modelsJsx = fs.readFileSync(path.join(ROOT, 'web/src/pages/Models.jsx'), 'utf8');
+  assert.match(modelsJsx, /sortModelsReadyFirst/);
+  assert.match(modelsJsx, /\/api\/workflows\/sync-defaults/);
 });

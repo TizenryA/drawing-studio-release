@@ -873,3 +873,24 @@ export function collectMissingWorkflowModels(selectedWorkflow, params = {}, mode
     totalCount: specs.length,
   };
 }
+
+export function sortModelsReadyFirst(models = [], getStage) {
+  const resolveStage =
+    typeof getStage === 'function'
+      ? getStage
+      : m =>
+          ['completed', 'failed', 'cancelled', 'interrupted', 'error'].includes(m?.status)
+            ? m.status
+            : (m?.stage || m?.status || 'drive');
+  const rank = m => {
+    const stage = resolveStage(m);
+    if (stage === 'ready') return 0;
+    if (['downloading', 'verifying', 'syncing'].includes(stage)) return 1;
+    if (stage === 'queued_sync') return 2;
+    return 3;
+  };
+  return (Array.isArray(models) ? models : [])
+    .map((item, idx) => ({ item, idx, rank: rank(item) }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map(entry => entry.item);
+}

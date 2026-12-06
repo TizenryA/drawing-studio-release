@@ -120,7 +120,7 @@ else:
     raise AssertionError('Embedded server did not become ready: ' + str(errs) + ' / ' + android_server.get_last_error())
 
 health = httpx.get(base + '/api/health', timeout=2.0).json()
-assert health == {{'ok': True, 'version': '1.0.48'}}, health
+assert health == {{'ok': True, 'version': '1.0.49'}}, health
 
 idx = httpx.get(base + '/', timeout=2.0)
 assert idx.status_code == 200 and 'Embedded' in idx.text, idx.status_code

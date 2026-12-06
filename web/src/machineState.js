@@ -1,3 +1,28 @@
+export const GPU_VRAM_GB = {
+  G4: 96,
+  H100: 80,
+  A100_80GB: 80,
+  A100: 40,
+  L4: 24,
+  V100: 16,
+  T4: 16,
+};
+
+export const HIGH_RAM_FIXED_GPUS = new Set(['L4', 'G4', 'H100', 'V5E1', 'V6E1']);
+
+export function isHighRamToggleableGpu(gpu) {
+  const upper = String(gpu || '').trim().toUpperCase();
+  return !upper || !HIGH_RAM_FIXED_GPUS.has(upper);
+}
+
+export function effectiveGpuVramGb(gpu, highRam = false, fallbackMemory = 0) {
+  const upper = String(gpu || '').trim().toUpperCase();
+  if (upper === 'A100' && Boolean(highRam)) {
+    return 80;
+  }
+  return GPU_VRAM_GB[upper] ?? (Number(fallbackMemory) || 0);
+}
+
 export function getMachineViewState(runtime, runtimeError) {
   const uncertain = !runtime || !!runtimeError;
   const state = runtime?.state;

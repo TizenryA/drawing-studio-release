@@ -200,6 +200,9 @@ async def lifespan(app):
     drive = Drive(settings)
     comfy = Comfy(runtime)
     workflows = WorkflowStore(DATA)
+    sync_res = workflows.sync_bundled(ROOT / 'workflows')
+    if sync_res['added']:
+        log.info('Synced %d bundled workflow preset(s): %s', len(sync_res['added']), ', '.join(sync_res['added']))
     gallery = Gallery(db, drive, DATA, settings=settings)
     oauth_flows = OAuthFlowManager(runtime, drive)
     tasks = Tasks(db, runtime, comfy, drive, workflows, emit, gallery=gallery, sync_model=sync_model)
@@ -218,7 +221,7 @@ async def lifespan(app):
         task.cancel()
 
 
-app = FastAPI(title='Drawing Studio', version='1.0.48', lifespan=lifespan)
+app = FastAPI(title='Drawing Studio', version='1.0.49', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -256,7 +259,7 @@ async def runtime_error(request, exc):
 
 @app.get('/api/health')
 async def health():
-    return {'ok': True, 'version': '1.0.48'}
+    return {'ok': True, 'version': '1.0.49'}
 
 
 @app.get('/api/auth/status')
@@ -639,7 +642,7 @@ async def runtime_logs():
 
 @app.post('/api/runtime/start', status_code=202)
 async def start_runtime(request: Request):
-    from .runtime import normalize_colab_account_id
+    from .runtime import HIGH_RAM_FIXED_GPUS, normalize_colab_account_id
     body = await request.json()
     gpu, mode = body.get('gpu', 'G4'), body.get('mode', settings().get('mode', 'temporary'))
     raw_account = body.get('account_id') or body.get('colab_account')
@@ -671,7 +674,9 @@ async def start_runtime(request: Request):
         settings_patch['active_colab_account'] = account_id
         runtime._quota = None
         runtime._quota_checked = 0.0
-    if high_ram is not None and bool(settings().get('high_ram')) != high_ram:
+    primary_upper = str(gpu or '').strip().upper()
+    can_persist_high_ram = policy_kwargs['gpu_strategy'] == 'fallback' or primary_upper not in HIGH_RAM_FIXED_GPUS
+    if high_ram is not None and can_persist_high_ram and bool(settings().get('high_ram')) != high_ram:
         settings_patch['high_ram'] = high_ram
     if settings_patch:
         db.save('settings', {'id': 'main', **settings_patch})
@@ -1268,6 +1273,11 @@ async def remove_preset(preset_id: str):
 @app.get('/api/workflows')
 async def list_workflows():
     return workflows.list()
+
+
+@app.post('/api/workflows/sync-defaults')
+async def sync_default_workflows():
+    return workflows.sync_bundled(ROOT / 'workflows')
 
 
 @app.get('/api/seedvr2/catalog')

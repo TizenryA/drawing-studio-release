@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { Search, Star, Download, Cloud, RefreshCw, ArrowUpRight, Pencil, Trash2, HardDrive, Upload, X, CheckSquare, ChevronDown, ChevronUp } from 'lucide-react';
 import { api, post, patch, remove, enc } from '../api';
 import { Button, IconButton, Field, NumberField, Cover, Empty, ErrorBox, Modal, Status, TaskStatus, TaskProgress, taskStage, words, formatSize, Fold } from '../ui';
+import { sortModelsReadyFirst } from '../taskData';
 
 const kinds = [
   ['all', '全部'],
@@ -51,6 +52,7 @@ export default function Models({ models, settings, workflows, onUse, refresh, er
   const [actionError, setError] = useState('');
   const [edit, setEdit] = useState(null);
   const [workflowOpen, setWorkflowOpen] = useState(false);
+  const [syncingWorkflows, setSyncingWorkflows] = useState(false);
   const [syncQueueOpen, setSyncQueueOpen] = useState(false);
 
   const setIdPending = (id, on) => {
@@ -103,6 +105,24 @@ export default function Models({ models, settings, workflows, onUse, refresh, er
     }
   };
 
+  const syncDefaultWorkflows = async () => {
+    setSyncingWorkflows(true);
+    setError('');
+    try {
+      const res = await post('/api/workflows/sync-defaults');
+      await refresh(['workflows']);
+      if (res?.added?.length) {
+        setNotice?.(`已增量同步 ${res.added.length} 个官方预置工作流：${res.added.join('、')}`);
+      } else {
+        setNotice?.('官方预置工作流已是最新（未覆盖任何自定义修改）');
+      }
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSyncingWorkflows(false);
+    }
+  };
+
   const tags = useMemo(() => [...new Set(models.flatMap(m => words(m.tags)))], [models]);
   const syncingModels = useMemo(
     () =>
@@ -116,13 +136,16 @@ export default function Models({ models, settings, workflows, onUse, refresh, er
   );
   const filtered = useMemo(
     () =>
-      models.filter(
-        m =>
-          (kind === 'all' || kindOf(m) === kind) &&
-          (!favorite || m.favorite) &&
-          (!status || taskStage(m) === status) &&
-          (!tag || words(m.tags).includes(tag)) &&
-          JSON.stringify(m).toLowerCase().includes(q.toLowerCase()),
+      sortModelsReadyFirst(
+        models.filter(
+          m =>
+            (kind === 'all' || kindOf(m) === kind) &&
+            (!favorite || m.favorite) &&
+            (!status || taskStage(m) === status) &&
+            (!tag || words(m.tags).includes(tag)) &&
+            JSON.stringify(m).toLowerCase().includes(q.toLowerCase()),
+        ),
+        taskStage,
       ),
     [models, kind, favorite, status, tag, q],
   );
@@ -383,10 +406,16 @@ export default function Models({ models, settings, workflows, onUse, refresh, er
 
       <Fold title="自定义与内置工作流列表">
         <p className="muted">导入原生 ComfyUI JSON，并提供字段映射。复杂节点可在 ComfyUI 中编辑。</p>
-        <Button onClick={() => setWorkflowOpen(true)}>
-          <Upload size={16} />
-          导入工作流
-        </Button>
+        <div className="row wrap" style={{ gap: '8px' }}>
+          <Button onClick={() => setWorkflowOpen(true)}>
+            <Upload size={16} />
+            导入工作流
+          </Button>
+          <Button disabled={syncingWorkflows} onClick={syncDefaultWorkflows}>
+            <RefreshCw size={15} />
+            {syncingWorkflows ? '同步中…' : '同步官方预设'}
+          </Button>
+        </div>
         <div className="workflow-list">
           {workflows.map(w => (
             <div className="row between" key={w.id}>

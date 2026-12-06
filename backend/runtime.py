@@ -35,6 +35,17 @@ GPU_VRAM_GB = {
     'V100': 16,
     'T4': 16,
 }
+HIGH_RAM_FIXED_GPUS = frozenset({'L4', 'G4', 'H100', 'V5E1', 'V6E1'})
+
+
+def effective_gpu_vram_gb(gpu: str | None, high_ram: bool = False) -> int:
+    """Return effective GPU VRAM in GB, accounting for A100 High-RAM (80 GB)."""
+    key = str(gpu or '').strip().upper()
+    if key == 'A100' and high_ram:
+        return 80
+    return GPU_VRAM_GB.get(key, 0)
+
+
 DEFAULT_GPU_FALLBACK_ORDER = ('G4', 'H100', 'A100', 'L4', 'T4')
 _ACTIVE_RUNTIME_STATES = {
     'allocating', 'waiting_for_capacity', 'bootstrapping', 'syncing',
@@ -610,7 +621,6 @@ class Runtime:
         if self.lifecycle_lock.locked() or self.handle.get('endpoint') or self.handle.get('state') in _ACTIVE_RUNTIME_STATES:
             raise AdapterError('机器正在运行、启动或待协调，禁止重复申请')
         aid = normalize_colab_account_id(account_id) if account_id is not None else self.oauth.active_account_id
-        effective_high_ram = bool(self.settings().get('high_ram')) if high_ram is None else bool(high_ram)
         policy = normalize_start_policy(
             gpu,
             gpu_strategy=gpu_strategy,
@@ -621,6 +631,9 @@ class Runtime:
             retry_interval=retry_interval,
             min_retry_interval=self._min_retry_interval,
         )
+        effective_high_ram = bool(self.settings().get('high_ram')) if high_ram is None else bool(high_ram)
+        if policy['gpu_strategy'] == 'single' and policy['gpu'] in HIGH_RAM_FIXED_GPUS:
+            effective_high_ram = False
         now = time.time()
         self.handle = {
             'state': 'allocating',
@@ -696,6 +709,9 @@ class Runtime:
                 available = await self.gpus(account_id=aid)
                 eligible_ids = [str(r['id']).upper() for r in (available.get('gpus') or []) if r.get('eligible', True)]
                 primary_gpu = policy['gpu']
+                use_high_ram = self.handle.get('high_ram')
+                if use_high_ram is None:
+                    use_high_ram = bool(self.settings().get('high_ram'))
                 if primary_gpu == 'CPU':
                     candidates = ['CPU']
                 elif policy['gpu_strategy'] == 'single':
@@ -706,7 +722,7 @@ class Runtime:
                     min_vram = policy['min_vram_gb']
                     candidates = [
                         g for g in policy['candidate_gpus']
-                        if g in eligible_ids and (min_vram <= 0 or GPU_VRAM_GB.get(g, 0) >= min_vram)
+                        if g in eligible_ids and (min_vram <= 0 or effective_gpu_vram_gb(g, high_ram=bool(use_high_ram)) >= min_vram)
                     ]
                     if not candidates:
                         raise TunnelRequestError(f'当前账号没有满足显存要求（≥ {min_vram:g} GB）的可用 GPU', kind='http')
@@ -736,10 +752,7 @@ class Runtime:
                     params = {'nbh': request_id.replace('-', '_').ljust(44, '.')}
                     if target_gpu != 'CPU':
                         params.update(variant='GPU', accelerator=target_gpu)
-                    use_high_ram = self.handle.get('high_ram')
-                    if use_high_ram is None:
-                        use_high_ram = bool(self.settings().get('high_ram'))
-                    if use_high_ram and target_gpu not in {'L4', 'V5E1', 'V6E1'}:
+                    if use_high_ram and target_gpu not in HIGH_RAM_FIXED_GPUS:
                         params['shape'] = 'hm'
                     self._save(
                         gpu=target_gpu,

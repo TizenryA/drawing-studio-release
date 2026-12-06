@@ -557,6 +557,14 @@ export async function demoApi(rawPath, options = {}) {
     }
     return clone(state.workflows);
   }
+  if (path === '/api/workflows/sync-defaults' && method === 'POST') {
+    return {
+      added: [],
+      skipped: state.workflows.map(w => w.id),
+      errors: [],
+      total: state.workflows.length,
+    };
+  }
   if (path.startsWith('/api/workflows/')) {
     const id = decodeURIComponent(path.split('/').pop());
     const found = state.workflows.find(w => w.id === id);

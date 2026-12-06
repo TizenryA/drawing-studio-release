@@ -998,6 +998,48 @@ class WorkflowStore:
         path.unlink()
         return True
 
+    def sync_bundled(self, source_dir=None) -> dict:
+        """Incrementally seed bundled workflows/*.json into data/workflows without overwriting user edits."""
+        src_dir = (
+            Path(source_dir)
+            if source_dir is not None
+            else Path(os.environ.get("DRAWING_ROOT", str(Path(__file__).resolve().parent.parent))) / "workflows"
+        )
+        added = []
+        skipped = []
+        errors = []
+        if not src_dir.is_dir() or src_dir.resolve() == self.directory.resolve():
+            return {"added": added, "skipped": skipped, "errors": errors, "total": 0}
+
+        for path in sorted(src_dir.glob("*.json")):
+            try:
+                raw_text = path.read_text(encoding="utf-8")
+                doc = json.loads(raw_text)
+                if not isinstance(doc, dict):
+                    raise ValueError("工作流预设 JSON 顶层须为对象")
+                ident = str(doc.get("id") or path.stem).strip()
+                target = self._file(ident)
+            except Exception as exc:
+                errors.append({"file": path.name, "error": str(exc)})
+                continue
+
+            if target.exists():
+                skipped.append(ident)
+                continue
+
+            content = raw_text if doc.get("id") == ident else json.dumps({**doc, "id": ident}, ensure_ascii=False, indent=2)
+            fd, temp = tempfile.mkstemp(dir=self.directory, prefix=".workflow-sync-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(content)
+                os.replace(temp, target)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+            added.append(ident)
+
+        return {"added": added, "skipped": skipped, "errors": errors, "total": len(added) + len(skipped)}
+
     @staticmethod
     def _validate(prompt):
         if not isinstance(prompt, dict) or not prompt:
