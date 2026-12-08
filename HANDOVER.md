@@ -1,12 +1,16 @@
-# Drawing Studio (`v1.0.49`) 源码与架构交接文档
+# Drawing Studio (`v1.1.0`) 源码与架构交接文档
 
-本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.0.49` 公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
+本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.1.0` 公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
 
 ---
 
 ## 1. 版本基线与演进历史
 
-- **源码基线版本**：`1.0.49`（`backend/main.py` 中的 `FastAPI(..., version='1.0.49')`、`GET /api/health` 返回 `{"ok": true, "version": "1.0.49"}`、`web/package.json` 版本号 `1.0.49`、`android/app/build.gradle` `versionCode 10049` / `versionName "1.0.49"`）。
+- **源码基线版本**：`1.1.0`（`backend/main.py` 中的 `FastAPI(..., version='1.1.0')`、`GET /api/health` 返回 `{"ok": true, "version": "1.1.0"}`、`web/package.json` 版本号 `1.1.0`、`android/app/build.gradle` `versionCode 10100` / `versionName "1.1.0"`）。
+- **`1.0.49` → `1.1.0` 核心变更**：
+  - **全场景模型一键直下 Google Drive**：新增 [backend/model_catalog.py](./backend/model_catalog.py)（公开模型目录、9 套资源包、`SEEDVR2_MODELS`、`rife49.pth`、Qwen4 NInfer 与 Essay Humanizer v2.0、工作流缺模解析与 URL 识别）与 [backend/model_downloader.py](./backend/model_downloader.py)（`DriveModelDownloader` 支持 `server` 16 MiB 零本地落盘流式上传 0 CU、`colab` 机房高速中转与 `auto` 路由，具备重定向 SSRF 防护、精确字节 SHA-256 校验、去重与 SQLite 注册）；[backend/drive.py](./backend/drive.py) 扩展 `'llm'` 分类与 `.ninfer` 扩展名并支持分段 Resumable 上传；[backend/main.py](./backend/main.py) 暴露 `/api/models/catalog`、`/api/models/workflow-missing/{workflow_id}` 与 `/api/models/downloads*`；前端在 [Models.jsx](./web/src/pages/Models.jsx)（3 标签下载弹窗）、[Draw.jsx](./web/src/pages/Draw.jsx)（缺模横幅一键补齐）及 [LlmStudio.jsx](./web/src/pages/LlmStudio.jsx) 联动支持，并补充 [ops/download_models.py](./ops/download_models.py) 独立 CLI；
+  - **Qwen4 L4 256K / G4 512K 双引擎 LLM 部署与线上热修复合入**：升级 [colab/llm_bootstrap.py](./colab/llm_bootstrap.py) 与 [backend/llm_runtime.py](./backend/llm_runtime.py) 为 `llama_cpp` + `ninfer` 双引擎（支持 L4 `SPK1337/Qwen4-35B-A3B-Uncensored-Unsloth-NInfer-v3` 与 G4 `Gabt123/Qwen4-35B-A3B-Heretic-NVFP4-NInfer-V3` `AllowA4`、`ctx_size <= 524288`、`f16`/`q8_0`/`q4_0`/`int8`/`fp8`/`nvfp4` KV Cache、`high_ram`、Drive 缓存优先拉取与可选 `frpc` 隧道）；合并线上 `'error'` 状态自愈、`_proxy_sem` 信号量防泄漏、`DELETE /api/kernels/{kid}` 内核清理与 [colab/bootstrap.py](./colab/bootstrap.py) `comfy_ref` 空值保护；暴露 `GET /api/llm/deploy-script` 与纯标准库 CLI [ops/deploy_llm.py](./ops/deploy_llm.py)；
+  - **Essay Humanizer v2.0（`HiggsQi/essay-humanizer`）集成**：新增 `essay-humanizer-v2-4b-grpo-q8`（`4.61 GB`，T4/8G 可跑）与 `essay-humanizer-v2-9b-grpo-q4`（`5.83 GB`）预设，并在 [web/src/llmState.js](./web/src/llmState.js) 与 [LlmStudio.jsx](./web/src/pages/LlmStudio.jsx) 加入 Mode 1（`temp=0.65`）与 Mode 2（GB/T 6447，`temp=0.55`、`top_p=0.92`、`repeat_penalty=1.05`）一键快捷改写栏；新增 [backend/test_v110_features.py](./backend/test_v110_features.py) 与扩展后的 `web/src/llmState.test.js`。
 - **`1.0.48` → `1.0.49` 核心变更**：
   - **GPU 已就绪模型置顶排序（Issue #3 追评）**：在 [web/src/taskData.js](./web/src/taskData.js) 新增 `sortModelsReadyFirst()` 并接入 [Models.jsx](./web/src/pages/Models.jsx) 筛选结果，将已同步就绪（`ready`）的模型稳定置顶，其后依次为下载/校验中、排队同步中与仅 Drive 模型；
   - **关掉 G4 / H100 高内存开关 + A100 High-RAM 80 GB 显存（Issue #7 追评）**：在 [backend/runtime.py](./backend/runtime.py) 与 [web/src/machineState.js](./web/src/machineState.js) 抽出 `HIGH_RAM_FIXED_GPUS`（`{'L4', 'G4', 'H100', 'V5E1', 'V6E1'}`）与 `effective_gpu_vram_gb` / `effectiveGpuVramGb`（`A100` 开启 High-RAM 时按 `80 GB` 显存计算），[Machine.jsx](./web/src/pages/Machine.jsx) 与 [backend/main.py](./backend/main.py) 锁定固定高内存机型开关并保留用户原有 `high_ram` 偏好；
@@ -87,7 +91,7 @@
 ### 2.3 模型与工作流管理（`web/src/pages/Models.jsx` + `backend/workflows.py`）
 
 1. **Drive 模型扫描与元信息编辑**：
-   - `POST /api/models/scan` 扫描 Drive `DrawingStudio/models/<kind>/` 目录（支持 13 种标准目录：`checkpoints`、`loras`、`vae`、`embeddings`、`controlnet`、`upscale_models`、`diffusion_models`、`text_encoders`、`clip`、`clip_vision`、`seedvr2`、`latent_upscale_models`、`vfi_models`），保留本地收藏、标签、家族（`family`）、触发词与备注。
+   - `POST /api/models/scan` 扫描 Drive `DrawingStudio/models/<kind>/` 目录（支持 14 种标准目录：`checkpoints`、`loras`、`vae`、`embeddings`、`controlnet`、`upscale_models`、`diffusion_models`、`text_encoders`、`clip`、`clip_vision`、`seedvr2`、`latent_upscale_models`、`vfi_models`、`llms`），保留本地收藏、标签、家族（`family`）、触发词与备注。
 2. **模型按需同步与断点续传**：
    - 同步通过 Colab Jupyter 控制通道在 GPU 内核侧直接向 Google Drive 下载，采用 `asyncio.Semaphore(2)` 限制并发数；写入 `.part` 临时文件并校验 MD5/字节数，取消时保留 `.part` 以备续传。
    - 在提交任务时，后端读取 ComfyUI `/object_info` 检查所有加载器声明的模型文件是否已在 GPU 就绪，仅同步缺失模型。
@@ -122,7 +126,7 @@
 2. **安全设置与独立 OAuth2 授权管理（`backend/oauth_flow.py` + `web/src/components/OAuthPanel.jsx`）**：
    - 管理员密码使用随机 16 字节盐 + `hashlib.scrypt(n=16384, r=8, p=1)` 存储；登录颁发 30 天有效 `drawing_session` HttpOnly Strict Cookie。
    - 内置独立的 Google Colab 与 Google Drive 授权向导，支持三种绑定方式：**PKCE 手动复制授权码/回调 URL**、**同源 HTTPS 弹窗回调**（`/api/oauth/{purpose}/callback`，由一次性高熵 `state` 令牌防护 CSRF）、**直接导入已有 JSON 凭据并联网验活**，以及 **测试连通性** 与 **解绑清理**。
-   - 凭据通过 `private_json` 严格以 `0600` 权限落盘至 `colab.json` / `drive.json`；`GET /api/settings` 与 `/api/oauth/*` 自动脱敏所有 `*token*`、`*secret*`、`*credential*`、`password_hash` 字段，仅返回掩码后 `client_id_preview` 与 `account_email`。
+   - 凭据通过 `private_json` 严格以 `0600` 权限落盘至 `colab.json` / `drive.json`；`GET /api/settings` 与 `/api/oauth/*` 自动脱敏所有 `*token*`、`*secret*`、`*credential*`、`password_hash` 字段，仅返回掩码后 `client_id_preview` 与 `account_email`。GCP Testing 模式下签发的 `refresh_token` 默认约 7 天过期，可在界面一键「重新授权」续期，说明见 [docs/OAUTH_SETUP.md](./docs/OAUTH_SETUP.md)。
    - 支持创建/查看前缀/随时吊销 `ds-...` 格式 API Key；`/v1/*` 请求记录耗时、状态码和 Key ID（`GET /api/requests`）。
 
 ---
@@ -137,7 +141,10 @@
 | [backend/database.py](./backend/database.py) | `Database`：SQLite WAL 封装、主表 `records(kind, id, payload)`、二级索引 `gallery_index` 与 `tasks_index`、轻量摘要构造 |
 | [backend/runtime.py](./backend/runtime.py) | `OAuth` 与 `Runtime`：Colab OAuth 自动刷新、隧道交互（`/tun/m/*`）、Jupyter Kernel WebSocket 命令执行、断连检测、CU 计费与显存探测 |
 | [backend/comfy.py](./backend/comfy.py) | `Comfy`：在 Colab 内核侧执行 ComfyUI HTTP/WS 代理请求、多端口健康探测、Drive 模型分块断点下载到 Colab 磁盘 |
-| [backend/drive.py](./backend/drive.py) | `Drive`：Google Drive API v3 客户端、文件夹缓存与项目目录管理、分块上传与下载校验 |
+| [backend/drive.py](./backend/drive.py) | `Drive`：Google Drive API v3 客户端、文件夹缓存与项目目录管理、分块上传（含 Resumable 会话）、`'llm'` 分类扫描与下载校验 |
+| [backend/model_catalog.py](./backend/model_catalog.py) | 公开模型目录、`MODEL_PACKS`（含 SeedVR2/RIFE/Qwen4/Essay Humanizer）、工作流缺模映射与 URL 解析 |
+| [backend/model_downloader.py](./backend/model_downloader.py) | `DriveModelDownloader`：`server` 零本地落盘流式直传与 `colab` 机房高速中转下载至 Drive（含 SHA-256 校验与 SSRF 防护） |
+| [backend/llm_runtime.py](./backend/llm_runtime.py) & [colab/llm_bootstrap.py](./colab/llm_bootstrap.py) | `LlmRuntime` 与 GPU 启动器：支持 `llama_cpp` / `ninfer` 双引擎、Qwen4 L4 256K / G4 512K、Essay Humanizer v2.0、Drive 缓存优先与可选 `frpc` 隧道 |
 | [backend/workflows.py](./backend/workflows.py) | `WorkflowStore`：8 个内置工作流生成（`_builtin`）、UI→API 图转换（`ui_to_api`）、参数映射、H3 控制与 `17k+5` 帧对齐、SeedVR2 参数校验、LoRA 槽位精确更新与尾链动态追加 |
 | [backend/tasks.py](./backend/tasks.py) | `Tasks`：持久化任务队列、双端口并发与重任务互斥调度、输入素材上传、ComfyUI 轮询与结果收集归档 |
 | [backend/gallery.py](./backend/gallery.py) | `Gallery`：图库归档、WebP 缩略图与高清预览生成、Drive 同步与项目迁移、256MB/512MB LRU 缓存修剪、`ffmpeg` 抽帧与视频拼接 |
@@ -158,6 +165,7 @@
 | [web/src/h3Video.js](./web/src/h3Video.js) | H3 视频模式识别、分辨率与帧率选项及提交载荷构建 |
 | [web/src/taskData.js](./web/src/taskData.js) | 任务类型识别、工作流分类徽章、规格摘要、耗时与 CU 格式化 |
 | [ops/import_workflows.py](./ops/import_workflows.py) | 无第三方依赖的公开工作流批量导入脚本（支持 `--dry-run`） |
+| [ops/download_models.py](./ops/download_models.py) & [ops/deploy_llm.py](./ops/deploy_llm.py) | 无第三方依赖的终端 CLI：批量下载模型到 Drive（支持工作流缺模/Pack/HF-Mirror）、一键部署 LLM 并校验 `/v1/chat/completions` |
 | [ops/register_h3_ab.py](./ops/register_h3_ab.py) | 专项注册 H3 工作流并核对缺失 FL2VA 模型的脚本 |
 | [ops/install_frame_interpolation.py](./ops/install_frame_interpolation.py) | 在就绪 GPU 上在线安装 `ComfyUI-Frame-Interpolation` 并重启 ComfyUI |
 | [ops/h3_gpu_control.py](./ops/h3_gpu_control.py) | 容器内通过 stdin 向运行中 Colab GPU 内核发送受控诊断代码 |
@@ -181,7 +189,8 @@
 | 鉴权与设置 | `POST /api/auth/logout`、`GET/PATCH /api/settings`、`GET/POST /api/keys`、`DELETE /api/keys/{key_id}`、`GET /api/requests`、`GET /api/events` |
 | OAuth 独立授权 | `GET /api/oauth/status`、`GET/POST /api/oauth/colab/accounts`、`DELETE /api/oauth/colab/accounts/{account_id}`、`POST /api/oauth/colab/active`、`POST /api/oauth/{purpose}/start`、`POST /api/oauth/{purpose}/exchange`、`GET /api/oauth/{purpose}/callback`、`POST /api/oauth/{purpose}/import`、`POST /api/oauth/{purpose}/test`、`DELETE /api/oauth/{purpose}` |
 | 运行时 | `GET /api/runtime`、`GET /api/runtime/gpus`、`GET /api/runtime/logs`、`POST /api/runtime/start`、`POST /api/runtime/stop`、`POST /api/runtime/reset`、`POST /api/runtime/recover`、`POST /api/runtime/restart` |
-| 模型与工作流 | `GET /api/models`、`POST /api/models/scan`、`PATCH/DELETE /api/models/{model_id}`、`POST /api/models/{model_id}/sync`、`POST /api/models/sync-batch`、`POST /api/models/{model_id}/sync/cancel`、`DELETE /api/models/{model_id}/cache`、`GET/POST /api/workflows`、`GET/DELETE /api/workflows/{workflow_id}`、`GET/POST/DELETE /api/presets` |
+| LLM Studio | `GET /api/llm`、`GET /api/llm/deploy-script`、`POST /api/llm/start`、`POST /api/llm/stop`、`POST /api/llm/reset`、`POST /api/llm/recover`、`POST /api/llm/chat`、`ANY /api/llm/v1/*` |
+| 模型与工作流 | `GET /api/models`、`GET /api/models/catalog`、`GET /api/models/workflow-missing/{workflow_id}`、`GET/POST /api/models/downloads`、`POST /api/models/downloads/{task_id}/{cancel,retry}`、`POST /api/models/scan`、`PATCH/DELETE /api/models/{model_id}`、`POST /api/models/{model_id}/sync`、`POST /api/models/sync-batch`、`POST /api/models/{model_id}/sync/cancel`、`DELETE /api/models/{model_id}/cache`、`GET/POST /api/workflows`、`GET/DELETE /api/workflows/{workflow_id}`、`GET/POST/DELETE /api/presets` |
 | 任务与上传 | `GET/POST /api/tasks`、`GET /api/tasks/{task_id}`、`POST /api/tasks/{task_id}/cancel`、`POST/GET /api/uploads` |
 | 图库与媒体 | `GET /api/gallery`、`GET/POST /api/gallery/projects`、`PATCH/DELETE /api/gallery/projects/{project_name}`、`POST /api/gallery/sync`、`POST /api/gallery/prune-local`、`POST /api/gallery/import`、`POST /api/gallery/batch`、`POST /api/gallery/concat`、`GET/PATCH/DELETE /api/gallery/{id}`、`GET /api/gallery/{id}/thumbnail`、`GET /api/gallery/{id}/preview`、`GET /api/gallery/{id}/download`、`GET /api/gallery/{id}/media`、`POST /api/gallery/{id}/extract-frame`、`POST /api/gallery/{id}/archive` |
 | OpenAI & ComfyUI | `GET /v1/models`、`POST /v1/images/generations`、`POST /v1/images/edits`、`ANY /comfy/{path}`、`WS /comfy/ws` |
@@ -253,7 +262,7 @@ STUDIO_DIR=/opt/drawing-studio bash ops/backup.sh
    - 先运行 `ops/backup.sh` 完成在线备份。
    - 执行 `docker compose build && docker compose up -d`。
 3. **上线后验收**：
-   - 验证 `GET /api/health` 返回 `{"ok": true, "version": "1.0.46"}`。
+   - 验证 `GET /api/health` 返回 `{"ok": true, "version": "1.1.0"}`。
    - 验证登录态、`/api/runtime` 状态接管、`GET /api/gallery?page=1&limit=12` 列表及视频播放（206 Range）。
 4. **回滚方法**：
    - 若需回滚，先在无活跃任务时停止容器，切回旧镜像版本并恢复升级前备份的 `data/` 与 `compose.yaml`，再启动容器。

@@ -1,4 +1,4 @@
-# Drawing Studio (`v1.0.49`)
+# Drawing Studio (`v1.1.0`)
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](./LICENSE)
 [![Live Preview](https://img.shields.io/badge/Demo-%E5%9C%A8%E7%BA%BF%E5%89%8D%E7%AB%AF%E9%A2%84%E8%A7%88-0ea5e9.svg)](https://tizenrya.github.io/drawing-studio-release/)
@@ -98,10 +98,17 @@
   - **原生自动排队抢卡与防降级策略**：机器页支持「仅抢指定卡（严格不降级）」与「自动轮询候选卡 + 最低显存安全下限（`G4 96GB / H100 80GB / A100 40GB / L4 24GB / T4 16GB`）」，按需开启「无空闲卡时自动排队抢卡」（默认关闭）。遇到机房暂无空闲（`NO_RUNTIMES / 503`）时先向 Colab `/tun/m/assignments` 核对已有实例再按间隔探测，遇到配额耗尽或授权过期立即停止，排队中可随时一键「停止抢卡」秒级中断。
   - 若开机或释放遭遇超时/网络抖动，进入 `allocation_unknown` 待协调状态并保留句柄，避免盲目重开造成多余扣费；实时统计本次运行时长、剩余 CU 余额与小时消耗速率，并在实例被 Colab 回收或断连时自动冻结运行计时与显存指标。
 - **模型管理与多线程并发续传**：
-  - 支持扫描 Drive `DrawingStudio/models/` 下 13 个标准分类目录（首次扫描若根目录或 `models/` 缺失会自动创建完整目录结构），在网页端维护模型家族、封面、标签、触发词、推荐权重与默认参数；运行未入库模型的工作流时直接清晰提示缺少的具体模型与对应目录，不写入空白幽灵模型卡。
+  - 支持扫描 Drive `DrawingStudio/models/` 下 14 个标准分类目录（首次扫描若根目录或 `models/` 缺失会自动创建完整目录结构，新增 `llms/` 存放 GGUF/NInfer 大模型权重），在网页端维护模型家族、封面、标签、触发词、推荐权重与默认参数；运行未入库模型的工作流时直接清晰提示缺少的具体模型与对应目录，不写入空白幽灵模型卡。
   - 推理前根据 ComfyUI `/object_info` 精确核查所需文件是否已在 GPU 就绪，只对缺失权重发起 Drive 直连下载；使用 **2 路模型并发信号量** + **单模型最高 6 路并发 HTTP `Range` 分段断点续传** + **30s 控制通道瞬态超时自动重试** 与 MD5/大小校验，支持在绘图页底部实时条盯进度、随时取消并保留 `.part`（失败/取消卡片同样保留已同步字节与百分比供自动续传），并在关机/重启/切换实例时自动清理残留 `ready` 状态。
-- **LLM Studio 独立大模型工作台与分账 CU 核算（`v1.0.47` 新增）**：
-  - 可用独立 Colab GPU（默认推荐 `L4` 运行量化模型，如 `Qwen3.8-27B` / 自定义 GGUF 仓库）一键拉起 `llama-server`，提供网页对话台、Think 思考折叠与完整 OpenAI 兼容接口（`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/api/llm/v1/*`）。
+- **全场景模型一键直下到 Google Drive（`v1.1.0` 新增）**：
+  - 无需在本地先下载再手动传网盘！支持公开图像模型（MOSS / Anima / Krea-2 / Illustrious / Civitai LoRA）、视频模型（MiniMax H3 / SeedVR2 / RIFE）与大模型（GGUF / NInfer）一键写入 Google Drive `DrawingStudio/models/`：
+    - **`server` 模式（0 CU，零本地落盘）**：控制面后端按 16 MiB 分块流式拉取并直接 Resumable 上传至 Google Drive；
+    - **`colab` 模式（机房带宽加速）**：当有活跃 Colab 实例时自动/可选在 GPU 内核侧高速中转上传 Drive，完成后保留可验证状态；
+    - **`auto` 自动路由**：支持 HuggingFace 官方源、`hf-mirror.com` 镜像、HF/Civitai Token、URL 直填解析、SHA-256 校验，以及 **绘图工作台缺模横幅** / **模型页** / **LLM Studio** 一键补齐全部缺失模型。
+- **LLM Studio 双引擎工作台与 Essay Humanizer v2.0（`v1.1.0` 升级）**：
+  - 支持 **`llama_cpp`**（通用 GGUF，最高 512K 上下文 `524288`）与 **`ninfer`** 双引擎：内置 **L4 256K**（`SPK1337/Qwen4-35B-A3B-Uncensored-Unsloth-NInfer-v3` + Engram）与 **G4 96GB 512K**（`Gabt123/Qwen4-35B-A3B-Heretic-NVFP4-NInfer-V3`，`revision="AllowA4"`）官方预设，`kv_cache_type` 支持 `f16`/`q8_0`/`q4_0`/`int8`/`fp8`/`nvfp4`，并支持 `high_ram`、Drive 缓存优先拉取与可选 `frpc` 隧道及 `/api/llm/deploy-script` 一键命令生成。
+  - **Essay Humanizer v2.0（`HiggsQi/essay-humanizer`）**：内置 `essay-humanizer-v2-4b-grpo-q8`（`4.61 GB`，8G 显存 / T4 可跑）与 `essay-humanizer-v2-9b-grpo-q4`（`5.83 GB`），并在对话台提供 **Mode 1（学术去 AI 味润色，`temp=0.65`）** 与 **Mode 2（GB/T 6447 摘要重构，`temp=0.55`）** 一键快捷栏。
+  - 提供纯 Python 标准库独立 CLI：[ops/deploy_llm.py](./ops/deploy_llm.py)（终端部署/巡检/Smoke Test）与 [ops/download_models.py](./ops/download_models.py)（终端批量下模型到 Drive）。
   - 生图实例与大模型实例相互隔离端点防误杀，并通过 `CuLedger`（`/api/cu/summary`）拆分记录两边的实时小时消耗、累计 CU 与历史会话明细。
 - **双端口调度与队列恢复**：
   - 支持在设置中将 Colab ComfyUI 并发 Worker 设为 `1` 或 `2`（监听 `8188 / 8189`）：轻型生图任务可在双端口并行执行，而视频生成或显存清理型重任务（如 SeedVR2）自动串行独占执行，避免爆显存。
@@ -126,7 +133,7 @@
 +----------------------------------------------+                                     +----------------------------------+
 |  Google Colab GPU 运行时                     | <---- OAuth Token / Range DL -----> |  Google Drive (独立存储账号)     |
 |  - colab/bootstrap.py                        |                                     |  DrawingStudio/                  |
-|  - ComfyUI Workers (8188 / 8189)             | <---- 上传无损原片 + 参数 JSON ---- |   ├── models/<13 类模型目录>/    |
+|  - ComfyUI Workers (8188 / 8189)             | <---- 上传无损原片 + 参数 JSON ---- |   ├── models/<14 类模型目录>/    |
 |  - Custom Nodes (SeedVR2 / RIFE / H3 等)     |                                     |   ├── workflows/                 |
 +----------------------------------------------+                                     |   └── outputs/projects/<项目名>/ |
                                                                                      +----------------------------------+
@@ -171,6 +178,7 @@ powershell -ExecutionPolicy Bypass -File ops\start-windows.ps1 -Port 7860 -Proxy
 - **导入凭据 JSON & 连通性探测**：兼容直接上传/粘贴已有 `colab.json` / `drive.json`（可选保存前实时校验 `refresh_token`），并提供 **测试连通性**（实时探测 Colab 可用 GPU/CU 余额与 Drive 登录邮箱）与 **解绑** 按钮。
 
 > 运行时 Token 过期会自动刷新并写回 `config/private/colab.json` 与 `config/private/drive.json`，因此请保证 `./config` 挂载目录可写；也支持通过环境变量 `DRAWING_COLAB_CLIENT_ID` / `DRAWING_DRIVE_CLIENT_ID` 等预置公共 Client ID。
+> **GCP Testing 模式 7 天过期提醒**：自建 GCP OAuth 应用处于未发布验证的「Testing」状态时，签发的 `refresh_token` 默认约 **7 天** 过期，到期前或遇到 `invalid_grant` 时在 **设置 → 账号授权** 重新点击授权即可秒级续期（不影响 Drive 中已有模型与作品）；多号长期使用可查阅 [docs/OAUTH_SETUP.md](./docs/OAUTH_SETUP.md) 了解测试用户与续期说明。
 
 ### 3. 配置 HTTPS 反向代理
 
@@ -201,14 +209,14 @@ python3 ops/import_workflows.py
 
 ### 5. Android 手机端部署（一体化独立 APK / Termux 一键脚本 / PWA）
 
-- **方案 A · 一体化全栈 Android APK（`drawing-studio-1.0.49-android.apk`，推荐，开箱即用免 Termux）**：
+- **方案 A · 一体化全栈 Android APK（`drawing-studio-1.1.0-android.apk`，推荐，开箱即用免 Termux）**：
   - 安装打开即可在手机本地运行完整的 Python 3.12 + FastAPI + SQLite 控制面与 React 前端，并内置全部 **31 个预置公开工作流**，登录页支持 **一键填入本机初始密码**。
   - 原生集成 Android 前台保活服务（`StudioServerService`）、`MediaStore.Downloads/DrawingStudio/` 原图与批量 ZIP 下载、`MediaMetadataRetriever` 视频封面与抽帧、系统浏览器 Google OAuth 跳转，以及「切换运行模式 / 服务器」（可随时改为连接远程 Termux / Docker / VPS）。工程源码见 [android/](./android/README.md)。
 - **方案 B · Termux 一行命令一键运行（免 Rust 秒装依赖）**：
   ```bash
   curl -fsSL https://raw.githubusercontent.com/TizenryA/drawing-studio-release/main/ops/termux-oneclick.sh | bash
   ```
-  或下载 Release 中的 `drawing-studio-1.0.49-android-termux.zip` 解压后，直接执行根目录的 `bash run-termux.sh`（内含详细说明文件 `TERMUX-使用说明.txt`），同样支持 `--lan` 局域网共享与 Termux:Widget 桌面图标，完整排障见 [ops/README-TERMUX.md](./ops/README-TERMUX.md)。
+  或下载 Release 中的 `drawing-studio-1.1.0-android-termux.zip` 解压后，直接执行根目录的 `bash run-termux.sh`（内含详细说明文件 `TERMUX-使用说明.txt`），同样支持 `--lan` 局域网共享与 Termux:Widget 桌面图标，完整排障见 [ops/README-TERMUX.md](./ops/README-TERMUX.md)。
 - **方案 C · PWA 添加到主屏幕**：浏览器访问任意部署实例均提供 `manifest.webmanifest` 与桌面图标，支持 Chrome / Safari 一键 **添加到主屏幕** 独立窗口运行。
 
 ---
@@ -242,6 +250,7 @@ python3 ops/import_workflows.py
 | `seedvr2/` | `seedvr2_ema_7b_sharp_fp16.safetensors` / `seedvr2_ema_7b_sharp_fp8_e4m3fn_mixed_block35_fp16.safetensors`<br>`seedvr2_ema_3b_fp16.safetensors` / `seedvr2_ema_3b_fp8_e4m3fn.safetensors` / `ema_vae_fp16.safetensors` | `numz/SeedVR2_comfyUI` / `AInVFX/SeedVR2_comfyUI` |
 | `latent_upscale_models/` | `minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors` | HuggingFace |
 | `vfi_models/` | `rife49.pth` | `Fannovel16/ComfyUI-Frame-Interpolation` |
+| `llms/` | `Qwen4-35B-A3B-*.ninfer` / `essay-humanizer-v2-*.gguf` | `SPK1337` / `Gabt123` / `HiggsQi/essay-humanizer` |
 
 ---
 
@@ -284,6 +293,22 @@ result = client.images.generate(
         },
     },
 )
+```
+
+### 独立 CLI 脚本（模型直下 Drive & LLM 无人值守部署）
+
+仓库在 `ops/` 提供无第三方依赖的纯标准库命令行工具（Windows / macOS / Linux / Termux 通用）：
+
+```bash
+export DRAWING_URL="http://127.0.0.1:8790"
+export DRAWING_API_KEY="ds-your-api-key"
+
+# 1. 按工作流缺模、资源包或自定义 URL 一键下载模型到 Google Drive
+python3 ops/download_models.py --workflow moss-sft --mode auto --wait
+python3 ops/download_models.py --pack seedvr2-balanced --hf-mirror --wait
+
+# 2. 部署 Qwen4 NInfer（L4 256K / G4 512K）或 Essay Humanizer v2.0 并做连通性自检
+python3 ops/deploy_llm.py --preset qwen4-35b-a3b-g4-ninfer --gpu G4 --smoke-test
 ```
 
 ### 异步任务提交（推荐用于视频、批量生图与长任务）

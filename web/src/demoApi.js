@@ -307,20 +307,32 @@ export async function demoApi(rawPath, options = {}) {
 
   if (!state.llmConfig) {
     state.llmConfig = {
-      preset_id: 'huihui-qwen3.8-27b-ud-q4-k-xl',
-      repo_id: 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
-      filename: 'Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf',
-      mmproj_filename: 'mmproj-model-bf16.gguf',
-      model_alias: 'qwen3.8-27b-uncensored',
+      preset_id: 'qwen4-35b-a3b-l4-ninfer',
+      engine: 'ninfer',
+      ninfer_profile: 'l4_sm89',
+      repo_id: 'SPK1337/Qwen4-35B-A3B-Uncensored-Unsloth-NInfer-v3',
+      revision: '',
+      filename: 'Qwen4-Heretic-V2-IQ4_XS-Vision-MTP-DFlash2-Q8_0.ninfer',
+      aux_filename: 'Qwen4-Engram-IQ4_NL.ninfer',
+      mmproj_filename: '',
+      model_alias: 'qwen4-35b-a3b-uncensored',
       gpu: 'L4',
       mode: 'temporary',
       idle_minutes: 60,
-      ctx_size: 32768,
-      kv_cache_type: 'q8_0',
+      ctx_size: 262144,
+      kv_cache_type: 'int8',
       parallel: 2,
       gpu_layers: 999,
       enable_thinking: true,
-      enable_vision: false,
+      enable_vision: true,
+      high_ram: false,
+      use_drive_cache: true,
+      hf_endpoint: '',
+      frp_enabled: false,
+      frp_server_addr: '',
+      frp_server_port: 7000,
+      frp_remote_port: 7029,
+      has_frp_token: false,
       has_hf_token: false,
       account_id: '',
       gpu_strategy: 'single',
@@ -331,12 +343,16 @@ export async function demoApi(rawPath, options = {}) {
       retry_interval: 30,
     };
   }
+  if (!state.modelDownloads) {
+    state.modelDownloads = [];
+  }
   if (!state.llmRuntime) {
     state.llmRuntime = {
       state: 'off',
       gpu: 'L4',
       mode: 'temporary',
-      model_alias: 'qwen3.8-27b-uncensored',
+      engine: 'ninfer',
+      model_alias: 'qwen4-35b-a3b-uncensored',
       colab_account: state.settings.active_colab_account || 'default',
       active_colab_account: state.settings.active_colab_account || 'default',
       uptime: 0,
@@ -360,7 +376,88 @@ export async function demoApi(rawPath, options = {}) {
     return {
       presets: [
         {
+          id: 'qwen4-35b-a3b-l4-ninfer',
+          group: 'qwen4-ninfer',
+          engine: 'ninfer',
+          ninfer_profile: 'l4_sm89',
+          label: 'Qwen4-35B-A3B 无审核 · L4 256K 性价比版（NInfer Heretic V2 IQ4_XS · ~147 tok/s）',
+          repo_id: 'SPK1337/Qwen4-35B-A3B-Uncensored-Unsloth-NInfer-v3',
+          filename: 'Qwen4-Heretic-V2-IQ4_XS-Vision-MTP-DFlash2-Q8_0.ninfer',
+          aux_filename: 'Qwen4-Engram-IQ4_NL.ninfer',
+          model_alias: 'qwen4-35b-a3b-uncensored',
+          size_gb: 21.96,
+          aux_gb: 11.52,
+          vram_estimate_gb: 19.3,
+          recommended_gpu: 'L4',
+          default_ctx_size: 262144,
+          default_kv_cache_type: 'int8',
+          default_parallel: 2,
+          default_enable_vision: true,
+          uncensored: true,
+          notes: 'dsh 线上 L4 验证方案（2.73 CU/h）：~147 tok/s，2×256K 上下文',
+        },
+        {
+          id: 'qwen4-35b-a3b-g4-ninfer',
+          group: 'qwen4-ninfer',
+          engine: 'ninfer',
+          ninfer_profile: 'g4_sm120a',
+          label: 'Qwen4-35B-A3B 无审核 · G4 96GB 满血 512K 版（NInfer AllowA4 · ~432 tok/s）',
+          repo_id: 'Gabt123/Qwen4-35B-A3B-Heretic-NVFP4-NInfer-V3',
+          revision: 'AllowA4',
+          filename: 'qwen4_35b_a3b_heretic_allowA4.ninfer',
+          model_alias: 'qwen4-35b-a3b-uncensored',
+          size_gb: 33.7,
+          vram_estimate_gb: 45.0,
+          recommended_gpu: 'G4',
+          default_ctx_size: 524288,
+          default_kv_cache_type: 'nvfp4',
+          default_parallel: 12,
+          default_enable_vision: true,
+          uncensored: true,
+          notes: 'dsh 96GB G4 满血方案：sm_120a + AllowA4 NVFP4，单路 ~432 tok/s，12×512K',
+        },
+        {
+          id: 'essay-humanizer-v2-4b-grpo-q8',
+          group: 'essay-humanizer',
+          engine: 'llama_cpp',
+          label: 'Essay Humanizer v2.0 · 4B GRPO Q8_0（论文/工科摘要去 AI 味 · 52/52 人工 · T4 可跑）',
+          repo_id: 'HiggsQi/essay-humanizer',
+          filename: 'v2.0/qwen3.5-4b-base-gguf/Qwen3.5-4B-Base.Q8_0.gguf',
+          model_alias: 'essay-humanizer-v2-4b',
+          size_gb: 4.61,
+          mmproj_gb: 0.0,
+          recommended_gpu: 'T4',
+          default_ctx_size: 16384,
+          default_kv_cache_type: 'q8_0',
+          default_parallel: 4,
+          default_enable_thinking: false,
+          default_enable_vision: false,
+          uncensored: false,
+          notes: 'HiggsQi 开源 v2.0 满贯版，仅 4.61 GB，免费 T4 16GB / L4 秒起',
+        },
+        {
+          id: 'essay-humanizer-v2-9b-grpo-q4',
+          group: 'essay-humanizer',
+          engine: 'llama_cpp',
+          label: 'Essay Humanizer v2.0 · 9B GRPO Q4_K_M（深度论文去 AI 味 · T4/L4 可跑）',
+          repo_id: 'HiggsQi/essay-humanizer',
+          filename: 'v2.0/qwen3.5-9b-base-gguf/Qwen3.5-9B-Base.Q4_K_M.gguf',
+          model_alias: 'essay-humanizer-v2-9b',
+          size_gb: 5.83,
+          mmproj_gb: 0.0,
+          recommended_gpu: 'T4',
+          default_ctx_size: 16384,
+          default_kv_cache_type: 'q8_0',
+          default_parallel: 4,
+          default_enable_thinking: false,
+          default_enable_vision: false,
+          uncensored: false,
+          notes: 'HiggsQi 开源 v2.0 9B GRPO 版本，5.83 GB',
+        },
+        {
           id: 'huihui-qwen3.8-27b-ud-q4-k-xl',
+          group: 'qwen3.8-gguf',
+          engine: 'llama_cpp',
           label: 'Qwen3.8-27B 无审核 · Huihui UD-Q4_K_XL（推荐 L4）',
           repo_id: 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
           filename: 'Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf',
@@ -375,6 +472,14 @@ export async function demoApi(rawPath, options = {}) {
         },
       ],
       default_config: clone(state.llmConfig),
+    };
+  }
+  if (path === '/api/llm/deploy-script') {
+    const pid = search.get('preset_id') || state.llmConfig.preset_id || 'qwen4-35b-a3b-l4-ninfer';
+    return {
+      cli_command: `python3 ops/deploy_llm.py --base-url "https://demo.drawing-studio.local" --preset ${pid} --gpu ${state.llmConfig.gpu || 'L4'} --mode persistent --auto-retry --smoke-test`,
+      colab_script: `# Demo 预设 ${pid}\nfrom colab.llm_bootstrap import bootstrap_llm\nbootstrap_llm({"preset_id": "${pid}"})\n`,
+      config: clone(state.llmConfig),
     };
   }
   if (path === '/api/llm/runtime' && method === 'GET') {
@@ -507,6 +612,70 @@ export async function demoApi(rawPath, options = {}) {
   if (path === '/api/requests') return clone(state.requests);
 
   if (path === '/api/models') return clone(state.models);
+  if (path === '/api/models/catalog') {
+    const installedSet = new Set(state.models.map(m => m.filename || m.name));
+    const demoCat = [
+      { id: 'moss-image-sft-int8', name: 'MOSS Image SFT (INT8)', filename: 'moss_image_sft_int8_convrot.safetensors', kind: 'diffusion_models', category: 'image', approx_gb: 5.04, notes: 'MOSS 主力底模' },
+      { id: 'qwen3.5-9b-int8-convrot', name: 'Qwen3.5-9B Encoder (INT8)', filename: 'qwen3.5_9b_int8_convrot.safetensors', kind: 'text_encoders', category: 'image', approx_gb: 9.08, notes: 'MOSS 文本编码器' },
+      { id: 'flux2-vae', name: 'FLUX.2 VAE', filename: 'flux2-vae.safetensors', kind: 'vae', category: 'image', approx_gb: 0.31, notes: 'MOSS VAE' },
+      { id: 'minimax-h3-fl2va-int8', name: 'MiniMax H3 FL2VA INT8', filename: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors', kind: 'diffusion_models', category: 'video', approx_gb: 20.0, notes: 'H3 视频底模' },
+      { id: 'rife49', name: 'RIFE 4.9 补帧权重', filename: 'rife49.pth', kind: 'vfi_models', category: 'video', approx_gb: 0.04, notes: '24fps 补帧' },
+      { id: 'qwen4-heretic-v2-iq4xs-ninfer', name: 'Qwen4-35B-A3B Heretic V2 IQ4_XS', filename: 'Qwen4-Heretic-V2-IQ4_XS-Vision-MTP-DFlash2-Q8_0.ninfer', kind: 'llm', category: 'llm', approx_gb: 21.96, notes: 'L4 256K NInfer 主模型' },
+      { id: 'qwen4-engram-iq4nl-ninfer', name: 'Qwen4 Engram IQ4_NL', filename: 'Qwen4-Engram-IQ4_NL.ninfer', kind: 'llm', category: 'llm', approx_gb: 11.52, notes: 'L4 RAM 词表' },
+      { id: 'essay-humanizer-v2-4b-q8', name: 'Essay Humanizer v2.0 4B Q8_0', filename: 'Qwen3.5-4B-Base.Q8_0.gguf', kind: 'llm', category: 'llm', approx_gb: 4.61, notes: '52/52 去 AI 味满贯版' },
+      { id: 'essay-humanizer-v2-9b-q4', name: 'Essay Humanizer v2.0 9B Q4_K_M', filename: 'Qwen3.5-9B-Base.Q4_K_M.gguf', kind: 'llm', category: 'llm', approx_gb: 5.83, notes: '9B 去 AI 味版本' },
+    ].map(m => ({ ...m, installed: installedSet.has(m.filename) }));
+    const packs = [
+      { id: 'moss-sft', name: 'MOSS SFT 入门套装', category: 'image', description: 'MOSS SFT INT8 + Qwen3.5-9B + FLUX.2 VAE', model_ids: ['moss-image-sft-int8', 'qwen3.5-9b-int8-convrot', 'flux2-vae'], total_gb: 14.43, missing_count: 0 },
+      { id: 'qwen4-l4-ninfer', name: 'Qwen4-35B-A3B L4 256K NInfer', category: 'llm', description: 'Heretic V2 IQ4_XS + Engram IQ4_NL (~147 tok/s)', model_ids: ['qwen4-heretic-v2-iq4xs-ninfer', 'qwen4-engram-iq4nl-ninfer'], total_gb: 33.48, missing_count: 2 },
+      { id: 'essay-humanizer-v2', name: 'Essay Humanizer v2.0 论文去 AI 味', category: 'llm', description: '4B Q8_0 (52/52 人工) + 9B Q4_K_M', model_ids: ['essay-humanizer-v2-4b-q8', 'essay-humanizer-v2-9b-q4'], total_gb: 10.44, missing_count: 2 },
+    ];
+    return {
+      models: demoCat,
+      packs,
+      active_colab_ready: { draw_ready: state.runtime.state === 'ready', llm_ready: state.llmRuntime.state === 'ready' },
+    };
+  }
+  if (path.startsWith('/api/models/workflow-missing/')) {
+    return { already_installed: [{ filename: 'moss_image_sft_int8_convrot.safetensors', kind: 'diffusion_models' }], downloadable: [], manual: [] };
+  }
+  if (path === '/api/models/downloads' && method === 'GET') {
+    return { jobs: clone(state.modelDownloads || []) };
+  }
+  if (path === '/api/models/downloads' && method === 'POST') {
+    const id = `dl_demo_${++state.seq}`;
+    const filename = body.filename || body.pack_id || (body.catalog_ids || [])[0] || 'demo_model.safetensors';
+    const job = {
+      id,
+      name: filename,
+      filename,
+      kind: body.kind || 'llm',
+      mode: body.mode === 'colab' ? 'colab' : 'server',
+      status: 'completed',
+      downloaded_bytes: 1024 * 1024 * 100,
+      total_bytes: 1024 * 1024 * 100,
+      progress: 100.0,
+      speed_bps: 0,
+      eta_seconds: 0,
+      skipped: false,
+      created_at: Math.floor(Date.now() / 1000),
+    };
+    state.modelDownloads = [job, ...(state.modelDownloads || [])];
+    return { jobs: [clone(job)], skipped: [], manual: [] };
+  }
+  if (path.startsWith('/api/models/downloads/')) {
+    const parts = path.split('/').filter(Boolean);
+    const id = decodeURIComponent(parts[3] || '');
+    if (method === 'DELETE') {
+      state.modelDownloads = (state.modelDownloads || []).filter(j => (id === 'completed' ? ['queued', 'downloading'].includes(j.status) : j.id !== id));
+      return { ok: true };
+    }
+    const job = (state.modelDownloads || []).find(j => j.id === id);
+    if (!job) throw new Error(`找不到下载任务 ${id}`);
+    if (parts[4] === 'cancel') job.status = 'cancelled';
+    if (parts[4] === 'retry') job.status = 'completed';
+    return clone(job);
+  }
   if (path === '/api/models/scan' && method === 'POST') return { ok: true, added: 0, total: state.models.length };
   if (path === '/api/models/sync-batch' && method === 'POST') {
     const ids = Array.isArray(body.ids) ? body.ids : [];

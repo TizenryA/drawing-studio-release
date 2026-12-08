@@ -63,7 +63,7 @@ import { setLoraStrength, removeLora } from '../loraSelection';
 
 export { defaultParams };
 
-export default function Draw({ params: p, setParams, models, presets, workflows, tasks, runtime, galleryProjects, refreshProjects, submit, refresh, errors, setNotice, navigate, pendingAutoGen, setPendingAutoGen, cancelPendingAutoGen }) {
+export default function Draw({ params: p, setParams, models, presets, workflows, tasks, runtime, galleryProjects, refreshProjects, submit, refresh, errors, setNotice, navigate, openModelDownloader, pendingAutoGen, setPendingAutoGen, cancelPendingAutoGen }) {
   const [loraOpen, setLoraOpen] = useState(false);
   const [workflowPickerOpen, setWorkflowPickerOpen] = useState(false);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
@@ -87,6 +87,37 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
   const [preSyncModal, setPreSyncModal] = useState(null);
   const [autoSubmitAfterSync, setAutoSubmitAfterSync] = useState(true);
   const [syncingBatch, setSyncingBatch] = useState(false);
+  const [downloadingMissing, setDownloadingMissing] = useState(false);
+
+  const downloadMissingForWorkflow = async (closePreSync = false) => {
+    const wfId = selectedWorkflow?.id;
+    if (!wfId) {
+      openModelDownloader?.({ tab: 'catalog' });
+      return;
+    }
+    setDownloadingMissing(true);
+    setError('');
+    try {
+      const res = await post('/api/models/downloads', {
+        workflow_id: wfId,
+        mode: 'auto',
+        also_cache_gpu: true,
+      });
+      const count = res?.jobs?.length || 0;
+      const manualCount = res?.manual?.length || 0;
+      await refresh(['model_downloads', 'models']);
+      if (closePreSync) setPreSyncModal(null);
+      if (count > 0) {
+        setNotice(`已加入 Drive 下载队列 ${count} 个缺失模型${manualCount ? `（另有 ${manualCount} 个需自定义链接）` : ''}，可前往「模型」页查看实时速度`);
+      } else {
+        openModelDownloader?.({ tab: 'workflow', workflowId: wfId });
+      }
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setDownloadingMissing(false);
+    }
+  };
 
   const closeLora = useCallback(() => setLoraOpen(false), []);
   const closeWorkflowPicker = useCallback(() => setWorkflowPickerOpen(false), []);
@@ -844,11 +875,22 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
                   {unindexedBuiltinModels.length > 0 && (
                     <div className="res-vram-warn" role="status">
                       <div>
-                        有 {unindexedBuiltinModels.length} 个模型尚未在 Google Drive 索引中（{unindexedBuiltinModels.map(r => r.filename).join('、')}）；若 GPU 未预装该模型，请先上传至 Drive 的 DrawingStudio/models/ 对应子目录并扫描。
+                        有 {unindexedBuiltinModels.length} 个模型尚未在 Google Drive 索引中（{unindexedBuiltinModels.map(r => r.filename).join('、')}）；若尚未上传至 Drive，可直接点击下方按钮从官方仓库流式下载入库。
                       </div>
-                      <Button className="mini-btn" style={{ marginTop: '6px' }} onClick={() => navigate('models')}>
-                        前往模型库扫描
-                      </Button>
+                      <div className="row wrap" style={{ gap: '8px', marginTop: '6px' }}>
+                        <Button
+                          primary
+                          className="mini-btn"
+                          disabled={downloadingMissing}
+                          onClick={() => downloadMissingForWorkflow(false)}
+                        >
+                          <Download size={13} />
+                          {downloadingMissing ? '正在入队…' : '一键下载缺失模型到 Drive'}
+                        </Button>
+                        <Button className="mini-btn" onClick={() => navigate('models')}>
+                          前往模型库 / 查看队列
+                        </Button>
+                      </div>
                     </div>
                   )}
                   {currentDepCheck.missingSynced.length > 0 && runtime?.state === 'ready' && (
@@ -1743,15 +1785,25 @@ export default function Draw({ params: p, setParams, models, presets, workflows,
                 跳过预检，直接提交任务
               </Button>
               {preSyncModal.unindexed.length > 0 && (
-                <Button
-                  disabled={syncingBatch}
-                  onClick={() => {
-                    setPreSyncModal(null);
-                    navigate('models');
-                  }}
-                >
-                  前往模型库扫描
-                </Button>
+                <>
+                  <Button
+                    primary={!preSyncModal.missingSynced.length}
+                    disabled={syncingBatch || downloadingMissing}
+                    onClick={() => downloadMissingForWorkflow(true)}
+                  >
+                    <Download size={15} />
+                    {downloadingMissing ? '正在入队…' : '下载缺失模型到 Drive'}
+                  </Button>
+                  <Button
+                    disabled={syncingBatch}
+                    onClick={() => {
+                      setPreSyncModal(null);
+                      navigate('models');
+                    }}
+                  >
+                    前往模型库扫描
+                  </Button>
+                </>
               )}
               {preSyncModal.missingSynced.length > 0 && (
                 <>

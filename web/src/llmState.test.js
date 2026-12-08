@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ESSAY_HUMANIZER_MODES,
   buildOpenAiSnippets,
   estimateLlmVramGb,
+  formatHumanizerPrompt,
   getLlmViewState,
   getLlmVramWarning,
   splitThinkContent,
@@ -62,4 +64,51 @@ test('splitThinkContent handles plain text, streaming open think, and closed thi
     answer: '正式回答',
     thinkingInProgress: false,
   });
+});
+
+test('NInfer L4/G4 VRAM estimator and Essay Humanizer v2.0 modes work cleanly', () => {
+  const l4 = getLlmVramWarning({
+    gpu: 'L4',
+    engine: 'ninfer',
+    ninferProfile: 'l4_sm89',
+    presetVramEstimateGb: 19.3,
+    ctxSize: 262144,
+  });
+  assert.equal(l4.level, 'ok');
+  assert.equal(l4.estimatedGb, 19.3);
+
+  const g4Ok = getLlmVramWarning({
+    gpu: 'G4',
+    engine: 'ninfer',
+    ninferProfile: 'g4_sm120a',
+    presetVramEstimateGb: 45.0,
+    ctxSize: 524288,
+  });
+  assert.equal(g4Ok.level, 'ok');
+
+  const g4OnL4Danger = getLlmVramWarning({
+    gpu: 'L4',
+    engine: 'ninfer',
+    ninferProfile: 'g4_sm120a',
+    presetVramEstimateGb: 45.0,
+    ctxSize: 524288,
+  });
+  assert.equal(g4OnL4Danger.level, 'danger');
+
+  const humanizerT4 = getLlmVramWarning({
+    gpu: 'T4',
+    engine: 'llama_cpp',
+    modelSizeGb: 4.61,
+    enableVision: false,
+    ctxSize: 16384,
+    kvCacheType: 'q8_0',
+  });
+  assert.equal(humanizerT4.level, 'ok');
+
+  assert.equal(ESSAY_HUMANIZER_MODES.essay.temperature, 0.65);
+  assert.equal(ESSAY_HUMANIZER_MODES.abstract.temperature, 0.55);
+  assert.equal(ESSAY_HUMANIZER_MODES.abstract.repeat_penalty, 1.05);
+  const absPrompt = formatHumanizerPrompt('abstract', '本文提出了一种方法。');
+  assert.match(absPrompt, /GB\/T 6447/);
+  assert.match(absPrompt, /本文提出了一种方法。/);
 });

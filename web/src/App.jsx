@@ -57,6 +57,7 @@ export default function App() {
   const [cuSummary, setCuSummary] = useState(null);
   const [settings, setSettings] = useState({});
   const [models, setModels] = useState([]);
+  const [modelDownloads, setModelDownloads] = useState([]);
   const [tasks, setTasks] = useState([]);
   const [presets, setPresets] = useState([]);
   const [workflows, setWorkflows] = useState([]);
@@ -105,11 +106,12 @@ export default function App() {
     } catch {}
   }, []);
 
-  const refresh = useCallback(async (keys = ['runtime', 'llm_runtime', 'llm_presets', 'cu_summary', 'settings', 'models', 'tasks', 'presets', 'workflows']) => {
+  const refresh = useCallback(async (keys = ['runtime', 'llm_runtime', 'llm_presets', 'cu_summary', 'settings', 'models', 'model_downloads', 'tasks', 'presets', 'workflows']) => {
     const urlMap = {
       llm_runtime: '/api/llm/runtime',
       llm_presets: '/api/llm/presets',
       cu_summary: '/api/cu/summary',
+      model_downloads: '/api/models/downloads',
       tasks: '/api/tasks?page=1&limit=30&paginated=true&include_active=true',
     };
     const setters = {
@@ -119,6 +121,7 @@ export default function App() {
       cu_summary: setCuSummary,
       settings: setSettings,
       models: v => setModels(list(v)),
+      model_downloads: v => setModelDownloads(Array.isArray(v?.jobs) ? v.jobs : list(v)),
       presets: v => setPresets(list(v)),
       workflows: v => setWorkflows(list(v)),
     };
@@ -175,6 +178,9 @@ export default function App() {
     );
   }, [refreshProjects]);
 
+  const modelDownloadsRef = useRef(modelDownloads);
+  useEffect(() => { modelDownloadsRef.current = modelDownloads; }, [modelDownloads]);
+
   useEffect(() => {
     const unauthorized = () => setLogin(true);
     window.addEventListener('studio:unauthorized', unauthorized);
@@ -183,12 +189,13 @@ export default function App() {
     let timerId = null;
     const poll = () => {
       if (document.visibilityState === 'visible') {
-        refresh(['runtime', 'llm_runtime', 'tasks', 'models']);
+        refresh(['runtime', 'llm_runtime', 'tasks', 'models', 'model_downloads']);
       }
       const hasActiveTask = tasksRef.current?.some(t => ['queued', 'running'].includes(t.status));
       const hasActiveSync = modelsRef.current?.some(m => ['queued_sync', 'downloading', 'verifying'].includes(m.status));
+      const hasActiveDl = modelDownloadsRef.current?.some(d => ['queued', 'probing', 'downloading', 'uploading'].includes(d.status));
       const hasActiveLlm = ['allocating', 'waiting_for_capacity', 'bootstrapping', 'downloading_binary', 'downloading_model', 'starting_llm', 'stopping'].includes(llmRuntimeRef.current?.state);
-      const activeNow = hasActiveTask || hasActiveSync || hasActiveLlm;
+      const activeNow = hasActiveTask || hasActiveSync || hasActiveDl || hasActiveLlm;
       const delay = sseConnectedRef.current ? (activeNow ? 3000 : 10000) : (activeNow ? 1500 : 5000);
       timerId = setTimeout(poll, delay);
     };
@@ -264,6 +271,14 @@ export default function App() {
             return next;
           });
         }
+      } else if (event === 'model_downloads' && data?.id) {
+        setModelDownloads(old => {
+          const idx = old.findIndex(j => j.id === data.id);
+          if (idx === -1) return [data, ...old].slice(0, 100);
+          const next = [...old];
+          next[idx] = { ...next[idx], ...data };
+          return next;
+        });
       }
     };
     return () => {
@@ -448,12 +463,20 @@ export default function App() {
     return task;
   };
 
+  const openModelDownloader = useCallback(opts => {
+    navigate('models');
+    requestAnimationFrame(() => {
+      window.dispatchEvent(new CustomEvent('studio:open-model-download', { detail: opts || {} }));
+    });
+  }, []);
+
   const common = {
     runtime,
     runtimeError: errors.runtime,
     runtimeAction,
     settings,
     models,
+    modelDownloads,
     tasks,
     presets,
     workflows,
@@ -466,6 +489,7 @@ export default function App() {
     continueVideo,
     keyframeFromVideo,
     navigate,
+    openModelDownloader,
     pendingAutoGen,
     setPendingAutoGen,
     cancelPendingAutoGen,
@@ -602,6 +626,9 @@ export default function App() {
             cuSummary={cuSummary}
             settings={settings}
             runtime={runtime}
+            models={models}
+            modelDownloads={modelDownloads}
+            openModelDownloader={openModelDownloader}
             refresh={refresh}
             setNotice={setNotice}
             openSettings={() => setSettingsOpen(true)}

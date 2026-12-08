@@ -1,7 +1,7 @@
 services:
   drawing-studio:
     build: .
-    image: drawing-studio:1.0.49
+    image: drawing-studio:1.1.0
     container_name: drawing-studio
     restart: unless-stopped
     ports:

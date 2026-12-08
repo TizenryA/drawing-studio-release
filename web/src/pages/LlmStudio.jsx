@@ -1,35 +1,41 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Sparkles, Power, RefreshCw, RotateCcw, Copy, Check, Terminal,
-  Send, Square, Trash2, KeyRound, Coins, Cpu, AlertTriangle, ChevronDown,
+  Send, Square, Trash2, KeyRound, Coins, Cpu, AlertTriangle, ChevronDown, Download, Cloud,
 } from 'lucide-react';
 import { IS_DEMO, api, post, patch, enc } from '../api';
 import { Button, ErrorBox, Field, Section, Status, Fold } from '../ui';
 import { formatCu } from '../taskData';
 import {
+  ESSAY_HUMANIZER_MODES,
   LLM_GPU_VRAM_GB,
   buildOpenAiSnippets,
+  formatHumanizerPrompt,
   getLlmViewState,
   getLlmVramWarning,
   splitThinkContent,
 } from '../llmState';
 
 const GPU_HINTS = {
-  L4: '24 GB 显存 · Qwen3.8-27B Q4 首推',
-  A100: '40 GB 显存 · 可跑 Q5 / Q8_0',
-  A100_80GB: '80 GB 显存 · 超长上下文',
-  H100: '80 GB 显存 · 旗舰吞吐',
-  G4: '96 GB 显存 · 最大显存',
-  V100: '16 GB 显存 · 仅适合小量化',
-  T4: '16 GB 显存 · 仅适合 Q2/Q3',
+  L4: '24 GB · Qwen4 NInfer 256K / Qwen3.8 Q4 首推 (2.73 CU/h)',
+  G4: '96 GB · Qwen4 512K 满血 AllowA4 (~432 tok/s)',
+  A100: '40 GB · 可开 High-RAM (80 GB) / Q5 / Q8_0',
+  A100_80GB: '80 GB · 超长上下文',
+  H100: '80 GB · 旗舰吞吐',
+  V100: '16 GB · Essay Humanizer / 小量化',
+  T4: '16 GB · Essay Humanizer v2.0 4B/9B 秒起',
 };
 
-const CTX_OPTIONS = [8192, 16384, 32768, 49152, 65536, 131072];
+const CTX_OPTIONS = [8192, 16384, 32768, 49152, 65536, 131072, 262144, 524288];
 
 const FALLBACK_DEFAULT_CONFIG = {
   preset_id: 'huihui-qwen3.8-27b-ud-q4-k-xl',
+  engine: 'llama_cpp',
+  ninfer_profile: 'l4_sm89',
   repo_id: 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
+  revision: '',
   filename: 'Huihui-Qwen3.8-27B-abliterated-UD-Q4_K_XL.gguf',
+  aux_filename: '',
   mmproj_filename: 'mmproj-model-bf16.gguf',
   model_alias: 'qwen3.8-27b-uncensored',
   gpu: 'L4',
@@ -41,6 +47,14 @@ const FALLBACK_DEFAULT_CONFIG = {
   gpu_layers: 999,
   enable_thinking: true,
   enable_vision: false,
+  high_ram: false,
+  use_drive_cache: true,
+  hf_endpoint: '',
+  frp_enabled: false,
+  frp_server_addr: '',
+  frp_server_port: 7000,
+  frp_remote_port: 7029,
+  frp_token: '',
   hf_token: '',
   account_id: '',
   gpu_strategy: 'single',
@@ -59,6 +73,10 @@ function formatUptime(seconds) {
   return h > 0 ? `${h} 小时 ${m} 分钟` : `${m} 分钟 ${s % 60} 秒`;
 }
 
+function baseFile(p) {
+  return String(p || '').split('/').pop() || '';
+}
+
 export default function LlmStudio({
   llmRuntime,
   llmError,
@@ -66,6 +84,9 @@ export default function LlmStudio({
   cuSummary,
   settings,
   runtime,
+  models = [],
+  modelDownloads = [],
+  openModelDownloader,
   refresh,
   setNotice,
   openSettings,
@@ -73,14 +94,16 @@ export default function LlmStudio({
   const presets = llmPresets?.presets || [];
   const serverCfg = llmRuntime?.config || llmPresets?.default_config || FALLBACK_DEFAULT_CONFIG;
 
-  const [form, setForm] = useState(() => ({ ...FALLBACK_DEFAULT_CONFIG, ...serverCfg, hf_token: '' }));
+  const [form, setForm] = useState(() => ({ ...FALLBACK_DEFAULT_CONFIG, ...serverCfg, hf_token: '', frp_token: '' }));
   const [dirty, setDirty] = useState(false);
   const [showCustomFields, setShowCustomFields] = useState(false);
+  const [showFrpFields, setShowFrpFields] = useState(false);
 
   const [gpus, setGpus] = useState([]);
   const [gpuInfo, setGpuInfo] = useState(null);
   const [gpuError, setGpuError] = useState('');
   const [busy, setBusy] = useState('');
+  const [cachingDrive, setCachingDrive] = useState(false);
   const [error, setError] = useState('');
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
@@ -88,11 +111,15 @@ export default function LlmStudio({
   const [serverLog, setServerLog] = useState('');
 
   const [snippetTab, setSnippetTab] = useState('curl');
+  const [deployScriptData, setDeployScriptData] = useState(null);
   const [copiedKey, setCopiedKey] = useState('');
 
-  // Chat playground state
-  const [systemPrompt, setSystemPrompt] = useState('你是一个直率、有帮助且不受多余限制的 AI 助手。');
+  // Chat playground + Essay Humanizer v2.0 mode
+  const [humanizerMode, setHumanizerMode] = useState('chat');
+  const [systemPrompt, setSystemPrompt] = useState(ESSAY_HUMANIZER_MODES.chat.systemPrompt);
   const [temperature, setTemperature] = useState(0.7);
+  const [topP, setTopP] = useState(0.95);
+  const [repeatPenalty, setRepeatPenalty] = useState(1.0);
   const [maxTokens, setMaxTokens] = useState(2048);
   const [messages, setMessages] = useState([]);
   const [chatInput, setChatInput] = useState('');
@@ -108,9 +135,18 @@ export default function LlmStudio({
         ...FALLBACK_DEFAULT_CONFIG,
         ...llmRuntime.config,
         hf_token: prev.hf_token || '',
+        frp_token: prev.frp_token || '',
       }));
     }
   }, [llmRuntime?.config, dirty]);
+
+  useEffect(() => {
+    if (snippetTab !== 'cli') return;
+    const pid = form.preset_id && form.preset_id !== 'custom' ? `?preset_id=${enc(form.preset_id)}` : '';
+    api('/api/llm/deploy-script' + pid)
+      .then(d => setDeployScriptData(d))
+      .catch(() => {});
+  }, [snippetTab, form.preset_id]);
 
   const colabAccounts = Array.isArray(settings?.colab_accounts) && settings.colab_accounts.length
     ? settings.colab_accounts
@@ -168,7 +204,16 @@ export default function LlmStudio({
     enableVision: form.enable_vision,
     ctxSize: form.ctx_size,
     kvCacheType: form.kv_cache_type,
+    engine: form.engine || 'llama_cpp',
+    ninferProfile: form.ninfer_profile || 'l4_sm89',
+    presetVramEstimateGb: selectedPreset?.vram_estimate_gb ?? null,
+    highRam: Boolean(form.high_ram),
   });
+
+  const driveCachedMain = models.some(m => (m.drive_file_id || m.file_id) && baseFile(m.filename || m.name) === baseFile(form.filename));
+  const driveCachedAux = !form.aux_filename || models.some(m => (m.drive_file_id || m.file_id) && baseFile(m.filename || m.name) === baseFile(form.aux_filename));
+  const driveCachedAll = driveCachedMain && driveCachedAux;
+  const activeDlCount = (modelDownloads || []).filter(d => d.kind === 'llm' && ['queued', 'probing', 'downloading', 'uploading'].includes(d.status)).length;
 
   const updateField = (key, val) => {
     setDirty(true);
@@ -184,34 +229,70 @@ export default function LlmStudio({
     }
     const preset = presets.find(p => p.id === nextId);
     if (!preset) return;
+    const nextEngine = preset.engine || 'llama_cpp';
+    const nextKv = preset.default_kv_cache_type || (nextEngine === 'ninfer' ? 'int8' : 'q8_0');
     setForm(old => ({
       ...old,
       preset_id: preset.id,
+      engine: nextEngine,
+      ninfer_profile: preset.ninfer_profile || (preset.recommended_gpu === 'G4' ? 'g4_sm120a' : 'l4_sm89'),
       repo_id: preset.repo_id,
+      revision: preset.revision || '',
       filename: preset.filename,
+      aux_filename: preset.aux_filename || '',
       mmproj_filename: preset.mmproj_filename || '',
       model_alias: preset.model_alias,
       ctx_size: preset.default_ctx_size || old.ctx_size,
-      gpu: old.gpu || preset.recommended_gpu || 'L4',
+      kv_cache_type: nextKv,
+      parallel: preset.default_parallel || old.parallel || 2,
+      enable_thinking: preset.default_enable_thinking !== undefined ? Boolean(preset.default_enable_thinking) : old.enable_thinking,
+      enable_vision: preset.default_enable_vision !== undefined ? Boolean(preset.default_enable_vision) : old.enable_vision,
+      gpu: preset.recommended_gpu || old.gpu || 'L4',
     }));
+
+    // Auto-select Essay Humanizer mode in chat playground when picking an Essay Humanizer model
+    if (preset.group === 'essay-humanizer' && humanizerMode === 'chat') {
+      applyHumanizerMode('essay');
+    }
+  };
+
+  const applyHumanizerMode = modeId => {
+    const modeCfg = ESSAY_HUMANIZER_MODES[modeId] || ESSAY_HUMANIZER_MODES.chat;
+    setHumanizerMode(modeCfg.id);
+    setSystemPrompt(modeCfg.systemPrompt);
+    setTemperature(modeCfg.temperature);
+    setTopP(modeCfg.top_p);
+    setRepeatPenalty(modeCfg.repeat_penalty);
+    setMaxTokens(modeCfg.max_tokens);
   };
 
   const buildConfigPayload = () => {
     const payload = {
       preset_id: form.preset_id,
+      engine: form.engine || 'llama_cpp',
+      ninfer_profile: form.ninfer_profile || 'l4_sm89',
       repo_id: form.repo_id,
+      revision: form.revision || '',
       filename: form.filename,
+      aux_filename: form.aux_filename || '',
       mmproj_filename: form.mmproj_filename || '',
       model_alias: form.model_alias,
       gpu: form.gpu || 'L4',
       mode: form.mode || 'temporary',
       idle_minutes: Number(form.idle_minutes) || 60,
       ctx_size: Number(form.ctx_size) || 32768,
-      kv_cache_type: form.kv_cache_type || 'q8_0',
+      kv_cache_type: form.kv_cache_type || (form.engine === 'ninfer' ? 'int8' : 'q8_0'),
       parallel: Number(form.parallel) || 2,
       gpu_layers: form.gpu_layers === '' ? 999 : Number(form.gpu_layers),
       enable_thinking: Boolean(form.enable_thinking),
       enable_vision: Boolean(form.enable_vision),
+      high_ram: Boolean(form.high_ram),
+      use_drive_cache: Boolean(form.use_drive_cache),
+      hf_endpoint: form.hf_endpoint || '',
+      frp_enabled: Boolean(form.frp_enabled),
+      frp_server_addr: form.frp_server_addr || '',
+      frp_server_port: Number(form.frp_server_port) || 7000,
+      frp_remote_port: Number(form.frp_remote_port) || 7029,
       account_id: form.account_id || '',
       gpu_strategy: form.gpu_strategy || 'single',
       fallback_gpus: form.gpu_strategy === 'fallback' ? effectiveFallbackGpus : (form.fallback_gpus || ['L4', 'A100', 'H100', 'G4']),
@@ -223,6 +304,9 @@ export default function LlmStudio({
     if (form.hf_token && form.hf_token.trim()) {
       payload.hf_token = form.hf_token.trim();
     }
+    if (form.frp_token && form.frp_token.trim()) {
+      payload.frp_token = form.frp_token.trim();
+    }
     return payload;
   };
 
@@ -230,7 +314,7 @@ export default function LlmStudio({
     const found = gpus.find(g => g.id === id);
     return LLM_GPU_VRAM_GB[id] ?? found?.memory ?? 0;
   };
-  const allGpuIds = gpus.length ? gpus.map(g => g.id).filter(Boolean) : ['L4', 'A100', 'H100', 'G4', 'T4'];
+  const allGpuIds = gpus.length ? gpus.map(g => g.id).filter(Boolean) : ['L4', 'G4', 'A100', 'H100', 'T4'];
   const effectiveFallbackGpus = [form.gpu, ...(form.fallback_gpus || []).filter(id => id && id !== form.gpu)]
     .filter(Boolean)
     .filter(id => id === form.gpu || !allGpuIds.length || allGpuIds.includes(id))
@@ -254,7 +338,7 @@ export default function LlmStudio({
     try {
       const res = await patch('/api/llm/config', buildConfigPayload());
       if (res?.config) {
-        setForm(prev => ({ ...FALLBACK_DEFAULT_CONFIG, ...res.config, hf_token: '' }));
+        setForm(prev => ({ ...FALLBACK_DEFAULT_CONFIG, ...res.config, hf_token: '', frp_token: '' }));
       }
       setDirty(false);
       setNotice?.('大模型配置已保存');
@@ -263,6 +347,42 @@ export default function LlmStudio({
       setError(e.message);
     } finally {
       setBusy('');
+    }
+  };
+
+  const cacheCurrentModelToDrive = async () => {
+    if (cachingDrive) return;
+    setCachingDrive(true);
+    setError('');
+    try {
+      const useMirror = form.hf_endpoint === 'https://hf-mirror.com';
+      const baseOpt = {
+        mode: 'auto',
+        use_hf_mirror: useMirror,
+        ...(form.hf_token?.trim() ? { hf_token: form.hf_token.trim() } : {}),
+      };
+      const items = [{ repo_path: form.filename, fn: baseFile(form.filename) }];
+      if (form.aux_filename) items.push({ repo_path: form.aux_filename, fn: baseFile(form.aux_filename) });
+      if (form.mmproj_filename && form.enable_vision) items.push({ repo_path: form.mmproj_filename, fn: baseFile(form.mmproj_filename) });
+
+      let queued = 0;
+      for (const it of items) {
+        const res = await post('/api/models/downloads', {
+          ...baseOpt,
+          repo_id: form.repo_id,
+          repo_path: it.repo_path,
+          revision: form.revision || 'main',
+          filename: it.fn,
+          kind: 'llm',
+        });
+        queued += res?.jobs?.length || 0;
+      }
+      await refresh(['model_downloads', 'models']);
+      setNotice?.(`已加入 Drive 缓存队列（${queued} 个权重文件），零本地磁盘直传 DrawingStudio/models/llm/`);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setCachingDrive(false);
     }
   };
 
@@ -310,7 +430,10 @@ export default function LlmStudio({
     ? Math.max(0, Math.ceil(llmRuntime.next_retry_at - nowSec))
     : 0;
 
-  const steps = ['分配 L4 / GPU', '安装 llama-server', '拉取 GGUF 权重', '加载模型至显存', 'OpenAI API 就绪'];
+  const isNinfer = (form.engine || llmRuntime?.engine) === 'ninfer';
+  const steps = isNinfer
+    ? [`分配 ${form.gpu || 'L4'} / GPU`, '安装 NInfer CUDA 引擎', '拉取 NInfer / Engram 权重', '加载显存与 KV 池', 'OpenAI API 就绪']
+    : ['分配 GPU', '安装 llama-server', '拉取 GGUF 权重', '加载模型至显存', 'OpenAI API 就绪'];
   const at = ({
     waiting_for_capacity: 0,
     allocating: 0,
@@ -326,14 +449,19 @@ export default function LlmStudio({
   const snippets = buildOpenAiSnippets({ origin, basePath: '/api/llm/v1', modelAlias: activeModelAlias });
   const unifiedSnippets = buildOpenAiSnippets({ origin, basePath: '/v1', modelAlias: activeModelAlias });
 
+  const qwen4Presets = presets.filter(p => p.group === 'qwen4-ninfer');
+  const humanizerPresets = presets.filter(p => p.group === 'essay-humanizer');
+  const qwen38Presets = presets.filter(p => !p.group || p.group === 'qwen3.8-gguf');
+
   const sendChat = async e => {
     e?.preventDefault();
-    const promptText = chatInput.trim();
-    if (!promptText || streaming) return;
+    const rawPrompt = chatInput.trim();
+    if (!rawPrompt || streaming) return;
     setChatError('');
     setChatStats(null);
 
-    const userMsg = { role: 'user', content: promptText };
+    const formattedPrompt = formatHumanizerPrompt(humanizerMode, rawPrompt);
+    const userMsg = { role: 'user', content: formattedPrompt, displayContent: rawPrompt };
     const nextHistory = [...messages, userMsg];
     setMessages([...nextHistory, { role: 'assistant', content: '', pending: true }]);
     setChatInput('');
@@ -348,7 +476,9 @@ export default function LlmStudio({
     }
 
     if (IS_DEMO) {
-      const demoReply = '<think>在演示模式下模拟 Qwen3.8-27B 无审核版思考输出。</think>\n你好！我是部署在 Colab L4 上的 `Qwen3.8-27B-abliterated` 模型，当前处于前端演示模式，真实部署后将通过 OpenAI 流式接口实时返回推理内容。';
+      const demoReply = humanizerMode !== 'chat'
+        ? `在实验对比分析中，所提架构在复杂噪声环境下保持了较高的特征一致性，与基线模型相比降低了推理时延与计算复杂度。（Demo 模式：真实部署 Essay Humanizer v2.0 4B/9B 后将实时流式改写去 AI 味）`
+        : `<think>在演示模式下模拟 ${activeModelAlias} 思考输出。</think>\n你好！我是部署在 Colab GPU 上的 \`${activeModelAlias}\` 模型，当前处于前端演示模式，真实部署后将通过 OpenAI 流式接口实时返回推理内容。`;
       setMessages([...nextHistory, { role: 'assistant', content: demoReply }]);
       setStreaming(false);
       return;
@@ -368,7 +498,9 @@ export default function LlmStudio({
         body: JSON.stringify({
           model: activeModelAlias,
           messages: reqMessages,
-          temperature: Number(temperature) || 0.7,
+          temperature: Number(temperature),
+          top_p: Number(topP),
+          repeat_penalty: Number(repeatPenalty),
           max_tokens: Number(maxTokens) || 2048,
           stream: true,
         }),
@@ -501,8 +633,9 @@ export default function LlmStudio({
 
         <section className="machine-card">
           <div className="row between wrap" style={{ gap: '8px' }}>
-            <div className="row" style={{ gap: '8px' }}>
+            <div className="row wrap" style={{ gap: '8px' }}>
               <Status state={llmRuntime?.state || 'off'} />
+              <span className="pill tone-muted">{isNinfer ? 'NInfer 极速引擎' : 'llama.cpp (GGUF)'}</span>
               {sharedAccount && <span className="cu-compare-pill">同号双开 · 已独立分账</span>}
             </div>
             <Button className="mini-btn" onClick={() => { loadGpus(); refresh(['llm_runtime', 'cu_summary', 'runtime']); }}>
@@ -635,7 +768,7 @@ export default function LlmStudio({
             {ready && (
               <Button onClick={() => action('restart')} disabled={!!busy || uncertain}>
                 <RefreshCw size={16} />
-                重启 llama-server
+                重启 {isNinfer ? 'ninfer-serve' : 'llama-server'}
               </Button>
             )}
           </div>
@@ -670,7 +803,7 @@ export default function LlmStudio({
             </select>
           </Field>
 
-          <Field label="GPU 型号（默认 L4 24GB）">
+          <Field label="GPU 型号">
             <select value={form.gpu} onChange={e => updateField('gpu', e.target.value)} disabled={active && !isUnknown}>
               {(gpus.length ? gpus : Object.keys(LLM_GPU_VRAM_GB).map(id => ({ id, name: id }))).map(g => {
                 const id = typeof g === 'string' ? g : (g.id || g.name);
@@ -684,17 +817,62 @@ export default function LlmStudio({
             </select>
           </Field>
 
+          {['A100', 'T4'].includes(String(form.gpu || '').toUpperCase()) && (
+            <label className="row" style={{ gap: '8px', cursor: active ? 'not-allowed' : 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={!!form.high_ram}
+                disabled={active}
+                onChange={e => updateField('high_ram', e.target.checked)}
+              />
+              <span className="small">启用高内存形态 (High-RAM，A100 解锁 80 GB 显存 / T4 扩展主机内存)</span>
+            </label>
+          )}
+
           <Field
-            label="模型预设（Hugging Face GGUF）"
-            hint={selectedPreset ? `${selectedPreset.notes} · 权重约 ${selectedPreset.size_gb} GB` : '支持填写任意公开或私有 Hugging Face GGUF 仓库'}
+            label="模型预设（Qwen4 NInfer · Essay Humanizer v2.0 · Qwen3.8 GGUF）"
+            hint={selectedPreset ? `${selectedPreset.notes} · 主权重约 ${selectedPreset.size_gb} GB` : '支持填写任意公开或私有 Hugging Face 仓库'}
           >
             <select value={form.preset_id} onChange={e => selectPreset(e.target.value)} disabled={active}>
-              {presets.map(p => (
-                <option key={p.id} value={p.id}>{p.label}</option>
-              ))}
-              <option value="custom">自定义 Hugging Face GGUF 仓库…</option>
+              {qwen4Presets.length > 0 && (
+                <optgroup label="Qwen4-35B-A3B · NInfer 极速引擎（dsh 实测 L4 256K / G4 512K）">
+                  {qwen4Presets.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+                </optgroup>
+              )}
+              {humanizerPresets.length > 0 && (
+                <optgroup label="Essay Humanizer v2.0 · 中文论文/工科摘要去 AI 味（T4/8G 可跑）">
+                  {humanizerPresets.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+                </optgroup>
+              )}
+              <optgroup label="Qwen3.8-27B · llama.cpp GGUF">
+                {qwen38Presets.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+              </optgroup>
+              <option value="custom">自定义 Hugging Face 仓库…</option>
             </select>
           </Field>
+
+          <div className="download-cache-bar row between wrap" style={{ gap: '8px' }}>
+            <div className="row wrap" style={{ gap: '6px', alignItems: 'center' }}>
+              <Cloud size={15} />
+              <span className="small">
+                {driveCachedAll
+                  ? 'Google Drive 已缓存当前模型（开机免等 HF 直读）'
+                  : '可将当前大模型提前直传入 Drive，加速每次换班开机'}
+              </span>
+              {activeDlCount > 0 && <span className="pill tone-info">Drive 下载中 ({activeDlCount})</span>}
+            </div>
+            <div className="row wrap" style={{ gap: '6px' }}>
+              <Button className="mini-btn" disabled={cachingDrive} onClick={cacheCurrentModelToDrive}>
+                <Download size={13} />
+                {cachingDrive ? '入队中…' : driveCachedAll ? '校验重传到 Drive' : '缓存到 Drive'}
+              </Button>
+              {openModelDownloader && (
+                <Button className="mini-btn" onClick={() => openModelDownloader({ tab: 'catalog', category: 'llm' })}>
+                  查看模型库/队列
+                </Button>
+              )}
+            </div>
+          </div>
 
           <div className={`vram-meter-bar tone-${vramWarn.level}`} role="status">
             <AlertTriangle size={15} />
@@ -702,6 +880,24 @@ export default function LlmStudio({
           </div>
 
           <div className="grid-two">
+            <Field label="推理引擎 (Engine)">
+              <select
+                value={form.engine || 'llama_cpp'}
+                disabled={active}
+                onChange={e => {
+                  const eng = e.target.value;
+                  updateField('engine', eng);
+                  if (eng === 'ninfer' && ['f16', 'q8_0', 'q4_0'].includes(form.kv_cache_type)) {
+                    updateField('kv_cache_type', form.ninfer_profile === 'g4_sm120a' ? 'nvfp4' : 'int8');
+                  } else if (eng === 'llama_cpp' && ['int8', 'fp8', 'nvfp4'].includes(form.kv_cache_type)) {
+                    updateField('kv_cache_type', 'q8_0');
+                  }
+                }}
+              >
+                <option value="llama_cpp">llama.cpp (通用 GGUF)</option>
+                <option value="ninfer">NInfer (Qwen4 混合架构 · DFlash2 极速)</option>
+              </select>
+            </Field>
             <Field label="上下文长度（ctx_size）">
               <select value={form.ctx_size} onChange={e => updateField('ctx_size', Number(e.target.value))} disabled={active}>
                 {CTX_OPTIONS.map(v => (
@@ -709,16 +905,27 @@ export default function LlmStudio({
                 ))}
               </select>
             </Field>
-            <Field label="KV 缓存精度">
-              <select value={form.kv_cache_type} onChange={e => updateField('kv_cache_type', e.target.value)} disabled={active}>
-                <option value="q8_0">Q8_0（推荐 · 省显存近无损）</option>
-                <option value="q4_0">Q4_0（极限长上下文）</option>
-                <option value="f16">FP16（最高精度 · 占显存多）</option>
-              </select>
-            </Field>
           </div>
 
           <div className="grid-two">
+            <Field label="KV 缓存精度">
+              <select value={form.kv_cache_type} onChange={e => updateField('kv_cache_type', e.target.value)} disabled={active}>
+                {form.engine === 'ninfer' ? (
+                  <>
+                    <option value="int8">INT8（L4 256K 首推）</option>
+                    <option value="nvfp4">NVFP4（Blackwell G4 512K 容量翻倍）</option>
+                    <option value="fp8">FP8（高精度 SWA 缓存）</option>
+                    <option value="f16">FP16</option>
+                  </>
+                ) : (
+                  <>
+                    <option value="q8_0">Q8_0（推荐 · 省显存近无损）</option>
+                    <option value="q4_0">Q4_0（极限长上下文）</option>
+                    <option value="f16">FP16（最高精度 · 占显存多）</option>
+                  </>
+                )}
+              </select>
+            </Field>
             <Field label="并发槽位（parallel）">
               <input
                 type="number"
@@ -729,6 +936,9 @@ export default function LlmStudio({
                 onChange={e => updateField('parallel', Math.max(1, Math.min(16, Number(e.target.value) || 1)))}
               />
             </Field>
+          </div>
+
+          <div className="grid-two">
             <Field label="空闲自动关机（分钟）">
               <input
                 type="number"
@@ -739,6 +949,14 @@ export default function LlmStudio({
                 onChange={e => updateField('idle_minutes', Math.max(1, Math.min(1440, Number(e.target.value) || 60)))}
               />
             </Field>
+            {form.engine === 'ninfer' && (
+              <Field label="NInfer 硬件配置档案">
+                <select value={form.ninfer_profile || 'l4_sm89'} disabled={active} onChange={e => updateField('ninfer_profile', e.target.value)}>
+                  <option value="l4_sm89">L4 Ada sm_89 预编译免编译包（性价比）</option>
+                  <option value="g4_sm120a">Blackwell G4 sm_120a 源码全编满血版</option>
+                </select>
+              </Field>
+            )}
           </div>
 
           <div className="row wrap" style={{ gap: '16px', margin: '6px 0' }}>
@@ -758,7 +976,25 @@ export default function LlmStudio({
                 disabled={active}
                 onChange={e => updateField('enable_vision', e.target.checked)}
               />
-              <span>挂载多模态视觉（mmproj，约 +0.9 GB）</span>
+              <span>启用多模态视觉（Overlay / mmproj）</span>
+            </label>
+            <label className="row" style={{ gap: '7px', cursor: active ? 'not-allowed' : 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={form.use_drive_cache !== false}
+                disabled={active}
+                onChange={e => updateField('use_drive_cache', e.target.checked)}
+              />
+              <span>优先从 Drive 缓存加载</span>
+            </label>
+            <label className="row" style={{ gap: '7px', cursor: active ? 'not-allowed' : 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={form.hf_endpoint === 'https://hf-mirror.com'}
+                disabled={active}
+                onChange={e => updateField('hf_endpoint', e.target.checked ? 'https://hf-mirror.com' : '')}
+              />
+              <span>HF-Mirror 国内加速</span>
             </label>
           </div>
 
@@ -785,7 +1021,7 @@ export default function LlmStudio({
           </div>
 
           <div className="capacity-policy-box">
-            <Field label="抢卡策略" hint="固定单卡严格只抢 L4 等指定型号；自动轮询可在无空闲 L4 时尝试备用大卡">
+            <Field label="抢卡策略（支持无空闲自动排队）" hint="固定单卡严格只抢目标型号（如 L4 或 T4）；自动轮询可在无空闲时依次探测备用卡">
               <div className="strategy-tabs" role="radiogroup" aria-label="大模型抢卡策略">
                 <button
                   type="button"
@@ -844,32 +1080,43 @@ export default function LlmStudio({
                   disabled={active && !isUnknown}
                   onChange={e => updateField('auto_retry', e.target.checked)}
                 />
-                <span>无空闲卡时自动排队抢卡</span>
+                <strong>无空闲卡时自动排队抢卡（推荐 L4/T4 高峰期开启）</strong>
               </label>
             </div>
           </div>
 
-          <button
-            type="button"
-            className="mini-btn"
-            style={{ alignSelf: 'flex-start' }}
-            onClick={() => setShowCustomFields(v => !v)}
-          >
-            <ChevronDown size={13} style={{ transform: showCustomFields ? 'rotate(180deg)' : 'none' }} />
-            {showCustomFields ? '收起仓库 / Model ID / HF Token 设置' : '展开仓库 / Model ID / HF Token 设置'}
-          </button>
+          <div className="row wrap" style={{ gap: '8px' }}>
+            <button type="button" className="mini-btn" onClick={() => setShowCustomFields(v => !v)}>
+              <ChevronDown size={13} style={{ transform: showCustomFields ? 'rotate(180deg)' : 'none' }} />
+              {showCustomFields ? '收起仓库 / Model ID / HF Token' : '展开仓库 / Model ID / HF Token'}
+            </button>
+            <button type="button" className="mini-btn" onClick={() => setShowFrpFields(v => !v)}>
+              <ChevronDown size={13} style={{ transform: showFrpFields ? 'rotate(180deg)' : 'none' }} />
+              {showFrpFields ? '收起 FRP 加密直连配置' : '可选：FRP 直连隧道（省去 WS 中转）'}
+            </button>
+          </div>
 
           {(showCustomFields || form.preset_id === 'custom') && (
             <div className="stack" style={{ gap: '10px' }}>
-              <Field label="Hugging Face 仓库（repo_id）">
-                <input type="text" value={form.repo_id} disabled={active} onChange={e => updateField('repo_id', e.target.value)} />
-              </Field>
-              <Field label="GGUF 主权重文件名">
+              <div className="grid-two">
+                <Field label="Hugging Face 仓库（repo_id）">
+                  <input type="text" value={form.repo_id} disabled={active} onChange={e => updateField('repo_id', e.target.value)} />
+                </Field>
+                <Field label="分支 / Revision（可选，如 AllowA4）">
+                  <input type="text" value={form.revision || ''} disabled={active} placeholder="main" onChange={e => updateField('revision', e.target.value)} />
+                </Field>
+              </div>
+              <Field label="主权重文件名">
                 <input type="text" value={form.filename} disabled={active} onChange={e => updateField('filename', e.target.value)} />
               </Field>
               <div className="grid-two">
-                <Field label="视觉权重文件（mmproj，可选）">
-                  <input type="text" value={form.mmproj_filename || ''} disabled={active} onChange={e => updateField('mmproj_filename', e.target.value)} />
+                <Field label={form.engine === 'ninfer' ? 'Engram 词表文件名（可选）' : '视觉权重文件（mmproj，可选）'}>
+                  <input
+                    type="text"
+                    value={(form.engine === 'ninfer' ? form.aux_filename : form.mmproj_filename) || ''}
+                    disabled={active}
+                    onChange={e => updateField(form.engine === 'ninfer' ? 'aux_filename' : 'mmproj_filename', e.target.value)}
+                  />
                 </Field>
                 <Field label="对外暴露的 Model ID（alias）">
                   <input type="text" value={form.model_alias} disabled={active} onChange={e => updateField('model_alias', e.target.value)} />
@@ -886,13 +1133,49 @@ export default function LlmStudio({
               </Field>
             </div>
           )}
+
+          {showFrpFields && (
+            <div className="stack" style={{ gap: '10px' }}>
+              <label className="row" style={{ gap: '8px', cursor: active ? 'not-allowed' : 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={!!form.frp_enabled}
+                  disabled={active}
+                  onChange={e => updateField('frp_enabled', e.target.checked)}
+                />
+                <span className="small">开机时同时拉起 frpc 0.71.0，将 127.0.0.1:18080 直连至 VPS frps</span>
+              </label>
+              <div className="grid-two">
+                <Field label="frps 服务器 IP / 域名">
+                  <input type="text" value={form.frp_server_addr || ''} disabled={active} placeholder="1.2.3.4" onChange={e => updateField('frp_server_addr', e.target.value)} />
+                </Field>
+                <Field label="frps 认证 Token">
+                  <input
+                    type="password"
+                    value={form.frp_token || ''}
+                    disabled={active}
+                    placeholder={llmRuntime?.config?.has_frp_token ? '已保存（留空保持不变）' : 'FRP Token'}
+                    onChange={e => updateField('frp_token', e.target.value)}
+                  />
+                </Field>
+              </div>
+              <div className="grid-two">
+                <Field label="frps 控制端口">
+                  <input type="number" value={form.frp_server_port || 7000} disabled={active} onChange={e => updateField('frp_server_port', Number(e.target.value) || 7000)} />
+                </Field>
+                <Field label="VPS 远端绑定端口">
+                  <input type="number" value={form.frp_remote_port || 7029} disabled={active} onChange={e => updateField('frp_remote_port', Number(e.target.value) || 7029)} />
+                </Field>
+              </div>
+            </div>
+          )}
         </Section>
       </div>
 
-      {/* Right Column: OpenAI API Info, Streaming Chat Playground, Progress & Logs */}
+      {/* Right Column: OpenAI API Info & Deploy Script, Streaming Chat & Essay Humanizer, Progress & Logs */}
       <div className="stack">
         <Section
-          title="OpenAI 兼容 API 接入"
+          title="OpenAI 兼容 API 与脚本部署"
           action={openSettings && (
             <Button className="mini-btn" onClick={openSettings}>
               <KeyRound size={13} />
@@ -939,20 +1222,36 @@ export default function LlmStudio({
             <div className="tabs" style={{ marginBottom: 0 }}>
               <button type="button" className={snippetTab === 'curl' ? 'active' : ''} onClick={() => setSnippetTab('curl')}>cURL</button>
               <button type="button" className={snippetTab === 'python' ? 'active' : ''} onClick={() => setSnippetTab('python')}>Python (openai)</button>
+              <button type="button" className={snippetTab === 'cli' ? 'active' : ''} onClick={() => setSnippetTab('cli')}>一键脚本部署</button>
             </div>
             <Button
               className="mini-btn"
-              onClick={() => copyText('code', snippetTab === 'curl' ? snippets.curl : snippets.python)}
+              onClick={() => {
+                const txt = snippetTab === 'curl'
+                  ? snippets.curl
+                  : snippetTab === 'python'
+                    ? snippets.python
+                    : (deployScriptData?.cli_command || '');
+                copyText('code', txt);
+              }}
             >
               {copiedKey === 'code' ? <Check size={13} /> : <Copy size={13} />}
-              复制代码
+              复制{snippetTab === 'cli' ? '部署命令' : '代码'}
             </Button>
           </div>
-          <pre className="llm-code-pre">{snippetTab === 'curl' ? snippets.curl : snippets.python}</pre>
+          <pre className="llm-code-pre">
+            {snippetTab === 'curl'
+              ? snippets.curl
+              : snippetTab === 'python'
+                ? snippets.python
+                : (deployScriptData
+                    ? `# 终端一行脚本部署当前预设（支持 --auto-retry 抢卡与 --smoke-test 冒烟测试）：\n${deployScriptData.cli_command}\n\n${deployScriptData.colab_script || ''}`
+                    : '正在生成当前预设的脚本命令…')}
+          </pre>
         </Section>
 
         <Section
-          title="在线流式对话测试"
+          title="在线流式对话与论文去 AI 味测试"
           action={messages.length > 0 && (
             <Button className="mini-btn" onClick={() => { setMessages([]); setChatStats(null); setChatError(''); }} disabled={streaming}>
               <Trash2 size={13} />
@@ -964,13 +1263,31 @@ export default function LlmStudio({
             <p className="muted small">当前大模型尚未就绪，请先在左侧点击「启动 {form.gpu || 'L4'} 大模型服务」，就绪后即可直接对话调试。</p>
           )}
 
+          {/* Essay Humanizer v2.0 Mode Bar */}
+          <div className="humanizer-bar">
+            <span className="small muted">快捷模式 (Essay Humanizer v2.0)：</span>
+            <div className="row wrap" style={{ gap: '6px' }}>
+              {Object.values(ESSAY_HUMANIZER_MODES).map(m => (
+                <button
+                  key={m.id}
+                  type="button"
+                  disabled={streaming}
+                  className={`mini-btn ${humanizerMode === m.id ? 'active-mode' : ''}`}
+                  onClick={() => applyHumanizerMode(m.id)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="grid-two">
             <Field label="Temperature">
               <input
                 type="number"
                 min={0}
                 max={2}
-                step={0.1}
+                step={0.05}
                 value={temperature}
                 onChange={e => setTemperature(Number(e.target.value))}
                 disabled={streaming}
@@ -1002,7 +1319,11 @@ export default function LlmStudio({
             <div className="llm-chat-messages">
               {messages.length === 0 ? (
                 <div className="muted small" style={{ textAlign: 'center', padding: '24px 8px' }}>
-                  发送第一条消息，实时测试 {activeModelAlias} 流式输出
+                  {humanizerMode === 'essay'
+                    ? '已开启「议论文去 AI 味」模式：直接粘贴中文论文段落发送即可自动应用 v2.0 改写模板'
+                    : humanizerMode === 'abstract'
+                      ? '已开启「GB/T 6447 工科摘要精修」模式：粘贴论文摘要即可按四要素无损去 AI 味改写'
+                      : `发送第一条消息，实时测试 ${activeModelAlias} 流式输出`}
                 </div>
               ) : (
                 messages.map((m, idx) => {
@@ -1010,7 +1331,7 @@ export default function LlmStudio({
                     return (
                       <div key={idx} className="llm-msg user">
                         <div className="llm-msg-role">渡鸦</div>
-                        <div className="llm-msg-body">{m.content}</div>
+                        <div className="llm-msg-body">{m.displayContent || m.content}</div>
                       </div>
                     );
                   }
@@ -1042,7 +1363,11 @@ export default function LlmStudio({
             <form className="row" style={{ gap: '8px', alignItems: 'flex-end' }} onSubmit={sendChat}>
               <textarea
                 rows={2}
-                placeholder={ready || IS_DEMO ? '输入测试提示词，Enter 发送，Shift+Enter 换行…' : '等待模型启动就绪…'}
+                placeholder={
+                  ready || IS_DEMO
+                    ? (humanizerMode === 'chat' ? '输入测试提示词，Enter 发送，Shift+Enter 换行…' : '粘贴待去 AI 味的论文段落或工科摘要，Enter 一键改写…')
+                    : '等待模型启动就绪…'
+                }
                 value={chatInput}
                 disabled={(!ready && !IS_DEMO) || streaming}
                 onChange={e => setChatInput(e.target.value)}
@@ -1062,7 +1387,7 @@ export default function LlmStudio({
               ) : (
                 <Button primary type="submit" disabled={(!ready && !IS_DEMO) || !chatInput.trim()}>
                   <Send size={15} />
-                  发送
+                  {humanizerMode === 'chat' ? '发送' : '去 AI 味'}
                 </Button>
               )}
             </form>
@@ -1083,7 +1408,7 @@ export default function LlmStudio({
           </ol>
         </Fold>
 
-        <Fold title="运行日志与 llama-server 输出" memory="llm-logs">
+        <Fold title={`运行日志与 ${isNinfer ? 'ninfer-serve' : 'llama-server'} 输出`} memory="llm-logs">
           <Button
             onClick={async () => {
               try {

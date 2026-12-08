@@ -15,8 +15,8 @@ from .runtime import OAuth, AdapterError, ROOT, private_json
 
 API = 'https://www.googleapis.com/drive/v3'
 FOLDER = 'application/vnd.google-apps.folder'
-KINDS = ('checkpoints', 'loras', 'vae', 'embeddings', 'controlnet', 'upscale_models', 'diffusion_models', 'text_encoders', 'clip', 'clip_vision', 'seedvr2', 'latent_upscale_models', 'vfi_models')
-MODEL_EXT = {'.safetensors', '.ckpt', '.pt', '.pth', '.bin', '.gguf', '.onnx'}
+KINDS = ('checkpoints', 'loras', 'vae', 'embeddings', 'controlnet', 'upscale_models', 'diffusion_models', 'text_encoders', 'clip', 'clip_vision', 'seedvr2', 'latent_upscale_models', 'vfi_models', 'llm')
+MODEL_EXT = {'.safetensors', '.ckpt', '.pt', '.pth', '.bin', '.gguf', '.onnx', '.ninfer'}
 FIELDS = 'id,name,size,mimeType,modifiedTime,md5Checksum,sha256Checksum,parents,webViewLink'
 
 
@@ -198,6 +198,8 @@ class Drive:
                 kind_by_folder.setdefault(fid, 'loras')
             elif name in {'checkpoint', 'checkpoints'}:
                 kind_by_folder.setdefault(fid, 'checkpoints')
+            elif name in {'llm', 'llms'}:
+                kind_by_folder.setdefault(fid, 'llm')
         scope_roots = set(str(x) for x in roots.values() if x)
         if s.get('drive_root_id'):
             scope_roots.add(str(s['drive_root_id']))
@@ -359,6 +361,42 @@ class Drive:
         if not result or not result.get('id') or int(result.get('size') or 0) != size or result.get('md5Checksum') != digest:
             raise AdapterError('Drive上传后大小/校验和不符；保留源文件')
         return result
+
+    async def find_in_folder(self, parent_id: str, name: str) -> list[dict]:
+        """List non-trashed files matching exact name inside parent folder."""
+        pid = file_id(parent_id)
+        query = f"trashed=false and '{q(pid)}' in parents and name='{q(name)}'"
+        return await self._list(query)
+
+    async def create_resumable_session(
+        self,
+        parent_id: str,
+        name: str,
+        *,
+        total_size: int | None = None,
+        mime: str = 'application/octet-stream',
+    ) -> str:
+        """Create a Google Drive resumable upload session URL."""
+        pid = file_id(parent_id)
+        headers = {'X-Upload-Content-Type': mime or 'application/octet-stream'}
+        if total_size is not None and int(total_size) >= 0:
+            headers['X-Upload-Content-Length'] = str(int(total_size))
+        session = await self._request(
+            'POST',
+            'https://www.googleapis.com/upload/drive/v3/files',
+            params={'uploadType': 'resumable', 'fields': FIELDS, 'supportsAllDrives': 'true'},
+            json={'name': str(name), 'parents': [pid]},
+            headers=headers,
+        )
+        location = session.headers.get('location', '')
+        parsed = urlsplit(location)
+        if (
+            parsed.scheme != 'https'
+            or parsed.hostname not in {'www.googleapis.com', 'content.googleapis.com'}
+            or not parsed.path.startswith('/upload/drive/v3/')
+        ):
+            raise AdapterError('Drive上传会话地址无效')
+        return location
 
     async def move_file(self, ident, new_parent_id, old_parent_ids=None):
         ident = file_id(ident)

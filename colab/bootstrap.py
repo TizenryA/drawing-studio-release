@@ -145,7 +145,7 @@ def bootstrap(config=None):
     COMFY.parent.mkdir(parents=True, exist_ok=True)
     if not (COMFY / '.git').exists():
         _run(['git', 'clone', 'https://github.com/comfyanonymous/ComfyUI.git', str(COMFY)])
-    _run(['git', 'fetch', '--depth', '1', 'origin', str(config.get('comfy_ref', 'master'))], COMFY)
+    _run(['git', 'fetch', '--depth', '1', 'origin', str(config.get('comfy_ref') or 'master')], COMFY)
     _run(['git', 'checkout', '--detach', 'FETCH_HEAD'], COMFY)
     _run([sys.executable, '-m', 'pip', 'install', '-r', str(COMFY / 'requirements.txt'), 'websocket-client'], COMFY)
     # Only repositories explicitly configured by the owner are installed/executed.

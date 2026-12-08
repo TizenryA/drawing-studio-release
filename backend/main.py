@@ -40,7 +40,7 @@ if not initial:
     db.save('settings', {'id': 'main', 'password_hash': password_hash(password), 'theme': 'system', 'mode': 'temporary', 'comfy_workers': 1, 'idle_minutes': 60, 'drive_root_name': 'DrawingStudio', 'prune_local_after_archive': True})
 auth = Auth(db)
 listeners = set()
-runtime = llm_runtime = cu_ledger = drive = comfy = workflows = tasks = gallery = oauth_flows = None
+runtime = llm_runtime = cu_ledger = drive = comfy = workflows = tasks = gallery = oauth_flows = model_downloader = None
 background = set()
 log = logging.getLogger(__name__)
 last_sync_activity = 0.0
@@ -170,7 +170,7 @@ def spawn(coroutine):
 
 @asynccontextmanager
 async def lifespan(app):
-    global runtime, llm_runtime, cu_ledger, drive, comfy, workflows, tasks, gallery, oauth_flows
+    global runtime, llm_runtime, cu_ledger, drive, comfy, workflows, tasks, gallery, oauth_flows, model_downloader
     from .cu_accounting import CuLedger
     from .llm_runtime import LlmRuntime
     from .runtime import Runtime
@@ -179,6 +179,7 @@ async def lifespan(app):
     from .workflows import WorkflowStore
     from .tasks import Tasks
     from .oauth_flow import OAuthFlowManager
+    from .model_downloader import DriveModelDownloader
     cu_ledger = CuLedger(DATA / 'cu_ledger.json')
     runtime = Runtime(
         settings,
@@ -188,16 +189,18 @@ async def lifespan(app):
         scope='image',
         active_runtimes_provider=_active_runtimes_snapshot,
     )
+    drive = Drive(settings)
     llm_runtime = LlmRuntime(
         settings,
         emit,
-        cu_ledger=cu_ledger,
+        cu_ledger=_get_cu_ledger(),
         protected_endpoints=_protected_for_llm,
         scope='llm',
         active_runtimes_provider=_active_runtimes_snapshot,
         data_dir=DATA,
+        drive=lambda: drive,
+        models_provider=lambda: db.list('models'),
     )
-    drive = Drive(settings)
     comfy = Comfy(runtime)
     workflows = WorkflowStore(DATA)
     sync_res = workflows.sync_bundled(ROOT / 'workflows')
@@ -205,11 +208,21 @@ async def lifespan(app):
         log.info('Synced %d bundled workflow preset(s): %s', len(sync_res['added']), ', '.join(sync_res['added']))
     gallery = Gallery(db, drive, DATA, settings=settings)
     oauth_flows = OAuthFlowManager(runtime, drive)
+    model_downloader = DriveModelDownloader(
+        db,
+        drive,
+        lambda: runtime,
+        lambda: llm_runtime,
+        emit,
+        DATA,
+    )
     tasks = Tasks(db, runtime, comfy, drive, workflows, emit, gallery=gallery, sync_model=sync_model)
     await tasks.start()
     watchdog = spawn(idle_watchdog())
     yield
     watchdog.cancel()
+    if model_downloader is not None:
+        await model_downloader.shutdown()
     for task in tuple(sync_tasks.values()):
         task.cancel()
     if sync_tasks:
@@ -221,7 +234,7 @@ async def lifespan(app):
         task.cancel()
 
 
-app = FastAPI(title='Drawing Studio', version='1.0.49', lifespan=lifespan)
+app = FastAPI(title='Drawing Studio', version='1.1.0', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -259,7 +272,7 @@ async def runtime_error(request, exc):
 
 @app.get('/api/health')
 async def health():
-    return {'ok': True, 'version': '1.0.49'}
+    return {'ok': True, 'version': '1.1.0'}
 
 
 @app.get('/api/auth/status')
@@ -812,8 +825,25 @@ def _get_llm_runtime():
             scope='llm',
             active_runtimes_provider=_active_runtimes_snapshot,
             data_dir=DATA,
+            drive=drive,
+            models_provider=lambda: db.list('models'),
         )
     return llm_runtime
+
+
+def _get_model_downloader():
+    global model_downloader
+    if model_downloader is None:
+        from .model_downloader import DriveModelDownloader
+        model_downloader = DriveModelDownloader(
+            db,
+            drive,
+            lambda: runtime,
+            lambda: llm_runtime,
+            emit,
+            DATA,
+        )
+    return model_downloader
 
 
 def _compute_llm_idle_anchor(state, *, now=None):
@@ -956,6 +986,75 @@ async def restart_llm_runtime():
     return await _get_llm_runtime().restart_server()
 
 
+@app.get('/api/llm/deploy-script')
+async def llm_deploy_script(request: Request, preset_id: str | None = None):
+    from .llm_runtime import normalize_llm_config, public_llm_config
+    rt = _get_llm_runtime()
+    cur_cfg = rt.get_config()
+    if preset_id:
+        try:
+            cur_cfg = public_llm_config(normalize_llm_config({'preset_id': preset_id}, rt._config))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+    base_url = str(request.base_url).rstrip('/')
+    pid = cur_cfg.get('preset_id') or 'custom'
+    gpu = cur_cfg.get('gpu') or 'L4'
+    ctx = cur_cfg.get('ctx_size') or 32768
+    kv = cur_cfg.get('kv_cache_type') or 'q8_0'
+    parallel = cur_cfg.get('parallel') or 2
+    cli_parts = [
+        'python3 ops/deploy_llm.py',
+        f'--base-url "{base_url}"',
+        f'--preset {pid}',
+        f'--gpu {gpu}',
+        f'--ctx {ctx}',
+        f'--kv {kv}',
+        f'--parallel {parallel}',
+        '--mode persistent',
+        '--auto-retry',
+        '--smoke-test',
+    ]
+    if cur_cfg.get('high_ram'):
+        cli_parts.append('--high-ram')
+    if cur_cfg.get('hf_endpoint') == 'https://hf-mirror.com':
+        cli_parts.append('--hf-mirror')
+    sanitized_boot = {
+        'engine': cur_cfg.get('engine') or 'llama_cpp',
+        'ninfer_profile': cur_cfg.get('ninfer_profile') or 'l4_sm89',
+        'repo_id': cur_cfg.get('repo_id'),
+        'revision': cur_cfg.get('revision') or None,
+        'filename': cur_cfg.get('filename'),
+        'aux_filename': cur_cfg.get('aux_filename') or None,
+        'mmproj_filename': cur_cfg.get('mmproj_filename') or None,
+        'model_alias': cur_cfg.get('model_alias'),
+        'ctx_size': ctx,
+        'kv_cache_type': kv,
+        'parallel': parallel,
+        'gpu_layers': cur_cfg.get('gpu_layers', 999),
+        'enable_thinking': cur_cfg.get('enable_thinking', True),
+        'enable_vision': cur_cfg.get('enable_vision', False),
+        'hf_endpoint': cur_cfg.get('hf_endpoint') or None,
+        'hf_token': '<YOUR_HF_TOKEN>' if cur_cfg.get('has_hf_token') else None,
+        'frp_enabled': bool(cur_cfg.get('frp_enabled')),
+        'frp_server_addr': cur_cfg.get('frp_server_addr') or None,
+        'frp_server_port': cur_cfg.get('frp_server_port') or 7000,
+        'frp_remote_port': cur_cfg.get('frp_remote_port') or 7029,
+        'frp_token': '<YOUR_FRP_TOKEN>' if cur_cfg.get('frp_enabled') else None,
+    }
+    colab_script = (
+        '# 在 Colab Jupyter 内核中执行，需先将 colab/llm_bootstrap.py 置于工作目录\n'
+        'from colab.llm_bootstrap import bootstrap_llm\n\n'
+        f'config = {json.dumps(sanitized_boot, ensure_ascii=False, indent=4)}\n'
+        'info = bootstrap_llm(config)\n'
+        'print(info)\n'
+    )
+    return {
+        'cli_command': ' '.join(cli_parts),
+        'colab_script': colab_script,
+        'config': cur_cfg,
+    }
+
+
 @app.get('/api/cu/summary')
 async def cu_summary():
     ledger = _get_cu_ledger()
@@ -1043,6 +1142,72 @@ async def scan_models():
         result.append(db.save('models', row))
     emit('models', result)
     return result
+
+
+@app.get('/api/models/catalog')
+async def models_catalog():
+    from .model_catalog import get_catalog
+    catalog = get_catalog(db.list('models'))
+    draw_ready = bool(runtime and getattr(runtime, 'handle', {}).get('state') == 'ready')
+    llm_ready = bool(llm_runtime and getattr(llm_runtime, 'handle', {}).get('state') == 'ready')
+    return {
+        **catalog,
+        'active_colab_ready': {'draw_ready': draw_ready, 'llm_ready': llm_ready},
+    }
+
+
+@app.get('/api/models/workflow-missing/{workflow_id}')
+async def workflow_missing_models(workflow_id: str):
+    from .model_catalog import resolve_workflow_downloads
+    if workflows is None:
+        raise HTTPException(503, '工作流存储尚未就绪')
+    wf = workflows.get(workflow_id)
+    if not wf:
+        raise HTTPException(404, '工作流不存在')
+    return resolve_workflow_downloads(wf, db.list('models'))
+
+
+@app.get('/api/models/downloads')
+async def list_model_downloads():
+    return {'jobs': _get_model_downloader().list_jobs()}
+
+
+@app.post('/api/models/downloads', status_code=202)
+async def create_model_download(request: Request):
+    from .runtime import AdapterError
+    body = await request.json()
+    try:
+        return await _get_model_downloader().enqueue(body, workflows_store=workflows)
+    except (AdapterError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.post('/api/models/downloads/{job_id}/cancel')
+async def cancel_model_download(job_id: str):
+    from .runtime import AdapterError
+    try:
+        return await _get_model_downloader().cancel(job_id)
+    except AdapterError as exc:
+        raise HTTPException(404, str(exc)) from None
+
+
+@app.post('/api/models/downloads/{job_id}/retry', status_code=202)
+async def retry_model_download(job_id: str):
+    from .runtime import AdapterError
+    try:
+        return await _get_model_downloader().retry(job_id)
+    except AdapterError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@app.delete('/api/models/downloads/{job_id}')
+async def delete_model_download(job_id: str):
+    from .runtime import AdapterError
+    try:
+        return _get_model_downloader().delete_job(job_id)
+    except AdapterError as exc:
+        code = 409 if '运行中' in str(exc) else 404
+        raise HTTPException(code, str(exc)) from None
 
 
 @app.patch('/api/models/{model_id}')
@@ -1186,8 +1351,11 @@ def _start_background_sync(model_id):
 
 @app.post('/api/models/{model_id}/sync')
 async def sync_model_route(model_id: str, wait: bool = False):
-    if not db.get('models', model_id):
+    row = db.get('models', model_id)
+    if not row:
         raise HTTPException(404, '模型不存在')
+    if row.get('kind') == 'llm':
+        raise HTTPException(400, 'LLM 模型无需同步到 ComfyUI，请在「大模型」页直接启动以自动加载')
     if runtime is None or (await runtime.status()).get('state') != 'ready':
         raise HTTPException(503, 'GPU/ComfyUI 未就绪，请先开机后再同步模型')
     if wait:
@@ -1209,7 +1377,8 @@ async def sync_models_batch(request: Request):
         if model_id in seen:
             continue
         seen.add(model_id)
-        if not db.get('models', model_id):
+        row = db.get('models', model_id)
+        if not row or row.get('kind') == 'llm':
             skipped.append(model_id)
             continue
         rows.append(_start_background_sync(model_id))
