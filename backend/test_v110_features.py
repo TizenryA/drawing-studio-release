@@ -152,7 +152,7 @@ class DriveAndCatalogTests(unittest.TestCase):
         for required in ('moss-sft', 'h3-int8', 'seedvr2-balanced', 'qwen4-l4-ninfer', 'qwen4-g4-ninfer', 'essay-humanizer-v2'):
             self.assertIn(required, pack_ids)
 
-        self.assertIsNotNone(lookup_catalog_model('Qwen4-Heretic-V2-IQ4_XS-Vision-MTP-DFlash2-Q8_0.ninfer'))
+        self.assertIsNotNone(lookup_catalog_model('Qwen4-35B-A3B-Heretic-V2-UD-IQ4_XS-MTP1207-Q5_K-DFlash2-Q8_0-Vision.ninfer'))
         self.assertIsNotNone(lookup_catalog_model('Qwen3.5-4B-Base.Q8_0.gguf'))
         self.assertIsNotNone(lookup_catalog_model('rife49.pth'))
 
@@ -370,6 +370,15 @@ class BootstrapAndVpsFixesTests(unittest.IsolatedAsyncioTestCase):
         back = normalize_llm_config({'preset_id': 'huihui-qwen3.8-27b-ud-q4-k-xl'}, g4)
         self.assertEqual(back['engine'], 'llama_cpp')
         self.assertEqual(back['kv_cache_type'], 'q8_0')
+        # Legacy SPK1337 IQ4_XS filename saved in llm_config.json auto-migrates to MTP1207-Q5_K
+        migrated = normalize_llm_config({
+            'preset_id': 'qwen4-35b-a3b-l4-ninfer',
+            'filename': 'Qwen4-Heretic-V2-IQ4_XS-Vision-MTP-DFlash2-Q8_0.ninfer',
+        })
+        self.assertEqual(
+            migrated['filename'],
+            'Qwen4-35B-A3B-Heretic-V2-UD-IQ4_XS-MTP1207-Q5_K-DFlash2-Q8_0-Vision.ninfer',
+        )
 
     async def test_error_state_auto_recovers_and_open_stream_no_sem_leak(self):
         with tempfile.TemporaryDirectory() as tmp:

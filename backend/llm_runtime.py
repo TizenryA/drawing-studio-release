@@ -55,7 +55,7 @@ LLM_PRESETS = [
         'ninfer_profile': 'l4_sm89',
         'label': 'Qwen4-35B-A3B 无审核 · L4 256K 性价比版（NInfer Heretic V2 IQ4_XS · ~147 tok/s）',
         'repo_id': 'SPK1337/Qwen4-35B-A3B-Uncensored-Unsloth-NInfer-v3',
-        'filename': 'Qwen4-Heretic-V2-IQ4_XS-Vision-MTP-DFlash2-Q8_0.ninfer',
+        'filename': 'Qwen4-35B-A3B-Heretic-V2-UD-IQ4_XS-MTP1207-Q5_K-DFlash2-Q8_0-Vision.ninfer',
         'aux_filename': 'Qwen4-Engram-IQ4_NL.ninfer',
         'mmproj_filename': None,
         'model_alias': 'qwen4-35b-a3b-uncensored',
@@ -70,7 +70,7 @@ LLM_PRESETS = [
         'default_parallel': 2,
         'default_enable_thinking': True,
         'default_enable_vision': True,
-        'expected_sha256': '896fb33b36e645077daec42be27298d85b2c604d759a4e0b87f974a31e2d6ac8',
+        'expected_sha256': '93d0d106209dfe75c1b66d57847b02f89b969dfadfc3c12b2d531ff5a60b9f76',
         'aux_sha256': 'a1cdbf066b838fa3c9a83f2687ecac22bb14d3c242590c29616a804a15ee8aaf',
         'uncensored': True,
         'notes': 'dsh 线上 L4 验证方案（2.73 CU/h）：预编译 NInfer sm_89 + 宿主锁页专家 + RAM Engram + DFlash2 + Vision Overlay，实测 ~147 tok/s，2×256K',
@@ -484,6 +484,11 @@ def normalize_llm_config(patch: dict | None = None, base: dict | None = None) ->
 
     merged['repo_id'] = validate_hf_repo_id(merged['repo_id'])
     merged['filename'] = validate_safe_relpath(merged['filename'])
+    if (
+        merged['repo_id'] == 'SPK1337/Qwen4-35B-A3B-Uncensored-Unsloth-NInfer-v3'
+        and merged['filename'] == 'Qwen4-Heretic-V2-IQ4_XS-Vision-MTP-DFlash2-Q8_0.ninfer'
+    ):
+        merged['filename'] = 'Qwen4-35B-A3B-Heretic-V2-UD-IQ4_XS-MTP1207-Q5_K-DFlash2-Q8_0-Vision.ninfer'
     for opt_rel in ('mmproj_filename', 'aux_filename'):
         if merged.get(opt_rel):
             merged[opt_rel] = validate_safe_relpath(merged[opt_rel])
