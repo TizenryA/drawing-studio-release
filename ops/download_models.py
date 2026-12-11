@@ -17,7 +17,7 @@ from deploy_llm import StudioClient  # noqa: E402
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description='Drawing Studio v1.1.1 模型直传 Google Drive 命令行工具（支持生图 / 视频 / SeedVR2 / LLM）',
+        description='Drawing Studio v1.1.2 模型直传 Google Drive 命令行工具（支持生图 / 视频 / SeedVR2 / LLM）',
     )
     p.add_argument('--base-url', default=os.environ.get('DRAWING_URL', 'http://127.0.0.1:8790'), help='Drawing Studio 服务地址')
     p.add_argument('--api-key', default=os.environ.get('DRAWING_API_KEY', ''), help='Bearer API Key (或设 DRAWING_API_KEY)')

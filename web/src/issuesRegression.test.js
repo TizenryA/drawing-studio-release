@@ -329,3 +329,49 @@ test('Issue #12: CSS theme tokens, progress bar, z-index, LLM Studio UX, compone
   assert.match(ps1, /Get-FileHash/);
   assert.match(ps1, /DRAWING_PRINT_INITIAL_PASSWORD/);
 });
+
+test('Issues #17 & #20: OAuthPanel redirectInit/account_id guard, ErrorBoundary, visible Modal focus filter, and foreground Windows ps1', () => {
+  const oauthPanel = fs.readFileSync(path.join(ROOT, 'web/src/components/OAuthPanel.jsx'), 'utf8');
+  assert.match(oauthPanel, /redirectInitRef/);
+  assert.match(oauthPanel, /msg\.account_id && accountId && msg\.account_id !== accountId/);
+
+  const uiJsx = fs.readFileSync(path.join(ROOT, 'web/src/ui.jsx'), 'utf8');
+  assert.match(uiJsx, /export function getFocusableElements/);
+  assert.match(uiJsx, /:not\(\[type="hidden"\]\)/);
+  assert.match(uiJsx, /offsetParent === null/);
+  assert.match(uiJsx, /export class ErrorBoundary/);
+  assert.match(uiJsx, /getDerivedStateFromError/);
+
+  const appJsx = fs.readFileSync(path.join(ROOT, 'web/src/App.jsx'), 'utf8');
+  for (const name of ['machine', 'llm', 'tasks', 'draw', 'models', 'gallery']) {
+    assert.match(appJsx, new RegExp(`<ErrorBoundary[^>]*name="${name}"`));
+  }
+
+  const ps1 = fs.readFileSync(path.join(ROOT, 'ops/start-windows.ps1'), 'utf8');
+  assert.doesNotMatch(ps1, /\bStart-Job\b/);
+  assert.match(ps1, /Start-Process -FilePath \$VenvPython/);
+  assert.match(ps1, /WaitForExit/);
+  assert.match(ps1, /mergedNoProxy/);
+});
+
+test('README & docs/screenshots assets resolve to existing non-empty files', () => {
+  for (const docName of ['README.md', 'README_EN.md']) {
+    const docPath = path.join(ROOT, docName);
+    assert.ok(fs.existsSync(docPath), `${docName} must exist`);
+    const content = fs.readFileSync(docPath, 'utf8');
+    assert.match(content, /docs\/screenshots\/hero-draw-dark\.webp/);
+    assert.match(content, /docs\/screenshots\/hero-draw-light\.webp/);
+    assert.match(content, /docs\/screenshots\/mobile-draw-dark\.webp/);
+    assert.match(content, /6 大工作台|6 Workbenches/);
+    assert.match(content, /8 MiB/);
+    assert.doesNotMatch(content, /llms\//);
+
+    const refs = [...content.matchAll(/src="(docs\/screenshots\/[^"]+|web\/demo-assets\/[^"]+)"/g)].map(m => m[1]);
+    assert.ok(refs.length >= 10, `${docName} should embed all demo screenshots`);
+    for (const rel of refs) {
+      const abs = path.join(ROOT, rel);
+      assert.ok(fs.existsSync(abs), `Missing screenshot referenced in ${docName}: ${rel}`);
+      assert.ok(fs.statSync(abs).size > 1000, `Empty screenshot in ${docName}: ${rel}`);
+    }
+  }
+});

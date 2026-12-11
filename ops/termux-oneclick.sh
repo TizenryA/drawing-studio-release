@@ -5,11 +5,11 @@ set -euo pipefail
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/TizenryA/drawing-studio-release/main/ops/termux-oneclick.sh | bash
 # Optional env vars:
-#   DRAWING_VERSION=1.1.1
+#   DRAWING_VERSION=1.1.2
 #   DRAWING_STUDIO_DIR="$HOME/drawing-studio"
 #   GITHUB_PROXY="https://ghproxy.net/"   # optional GitHub download accelerator prefix
 
-VERSION="${DRAWING_VERSION:-1.1.1}"
+VERSION="${DRAWING_VERSION:-1.1.2}"
 TARGET_DIR="${DRAWING_STUDIO_DIR:-$HOME/drawing-studio}"
 GITHUB_REPO="TizenryA/drawing-studio-release"
 ZIP_NAME="drawing-studio-${VERSION}-android-termux.zip"

@@ -244,12 +244,15 @@ function OAuthAccountCard({
   const clientFileRef = useRef(null);
   const credFileRef = useRef(null);
   const popupRef = useRef(null);
+  const redirectInitRef = useRef('');
 
   useEffect(() => {
-    if (!redirectUri && info?.default_manual_redirect_uri) {
-      setRedirectUri(info.default_manual_redirect_uri);
+    const scopeKey = `${purpose}:${accountId || ''}`;
+    if (redirectInitRef.current !== scopeKey && info?.default_manual_redirect_uri) {
+      redirectInitRef.current = scopeKey;
+      setRedirectUri(prev => prev || info.default_manual_redirect_uri);
     }
-  }, [info?.default_manual_redirect_uri, redirectUri]);
+  }, [purpose, accountId, info?.default_manual_redirect_uri]);
 
   useEffect(() => {
     const onMsg = async event => {
@@ -257,6 +260,7 @@ function OAuthAccountCard({
       if (!popupRef.current || event.source !== popupRef.current) return;
       const msg = event.data;
       if (!msg || msg.type !== 'studio:oauth-complete' || msg.purpose !== purpose) return;
+      if (purpose === 'colab' && msg.account_id && accountId && msg.account_id !== accountId) return;
       popupRef.current = null;
       if (msg.ok) {
         setError('');
@@ -271,7 +275,7 @@ function OAuthAccountCard({
     };
     window.addEventListener('message', onMsg);
     return () => window.removeEventListener('message', onMsg);
-  }, [purpose, meta.title, expanded, onToggle, onReload, setNotice]);
+  }, [purpose, accountId, meta.title, expanded, onToggle, onReload, setNotice]);
 
   const copyText = async (text, msg) => {
     try {

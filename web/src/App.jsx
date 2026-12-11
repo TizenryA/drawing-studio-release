@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Cpu, PenLine, Boxes, Images, Settings, Check, LogIn, Sparkles, ChevronDown, ChevronUp } from 'lucide-react';
 import { api, list, post, resetDemo } from './api';
-import { IconButton, ErrorBox, Status, TaskStatus, TaskProgress, isTaskActive, taskStage } from './ui';
+import { IconButton, ErrorBox, ErrorBoundary, Status, TaskStatus, TaskProgress, isTaskActive, taskStage } from './ui';
 import Machine from './pages/Machine';
 import LlmStudio from './pages/LlmStudio';
 import { videoPayload } from './h3Video';
@@ -617,27 +617,49 @@ export default function App() {
         </header>
 
         <ErrorBox error={errors.runtime} retry={() => refresh(['runtime'])} />
-        <div hidden={page !== 'machine'}><Machine {...common} openSettings={() => setSettingsOpen(true)} /></div>
-        <div hidden={page !== 'llm'}>
-          <LlmStudio
-            llmRuntime={llmRuntime}
-            llmError={errors.llm_runtime}
-            llmPresets={llmPresets}
-            cuSummary={cuSummary}
-            settings={settings}
-            runtime={runtime}
-            models={models}
-            modelDownloads={modelDownloads}
-            openModelDownloader={openModelDownloader}
-            refresh={refresh}
-            setNotice={setNotice}
-            openSettings={() => setSettingsOpen(true)}
-          />
+        <div hidden={page !== 'machine'}>
+          <ErrorBoundary name="machine" title="机器与额度页面渲染异常">
+            <Machine {...common} openSettings={() => setSettingsOpen(true)} />
+          </ErrorBoundary>
         </div>
-        <div hidden={page !== 'tasks'}><Tasks {...common} active={page === 'tasks'} error={errors.tasks} /></div>
-        <div hidden={page !== 'draw'}><Draw {...common} params={params} setParams={setParams} errors={errors} /></div>
-        <div hidden={page !== 'models'}><Models {...common} onUse={useModel} error={errors.models} /></div>
-        <div hidden={page !== 'gallery'}><Gallery {...common} active={page === 'gallery'} /></div>
+        <div hidden={page !== 'llm'}>
+          <ErrorBoundary name="llm" title="大模型工作台渲染异常">
+            <LlmStudio
+              llmRuntime={llmRuntime}
+              llmError={errors.llm_runtime}
+              llmPresets={llmPresets}
+              cuSummary={cuSummary}
+              settings={settings}
+              runtime={runtime}
+              models={models}
+              modelDownloads={modelDownloads}
+              openModelDownloader={openModelDownloader}
+              refresh={refresh}
+              setNotice={setNotice}
+              openSettings={() => setSettingsOpen(true)}
+            />
+          </ErrorBoundary>
+        </div>
+        <div hidden={page !== 'tasks'}>
+          <ErrorBoundary name="tasks" title="任务队列页面渲染异常">
+            <Tasks {...common} active={page === 'tasks'} error={errors.tasks} />
+          </ErrorBoundary>
+        </div>
+        <div hidden={page !== 'draw'}>
+          <ErrorBoundary name="draw" title="绘图工作台渲染异常">
+            <Draw {...common} params={params} setParams={setParams} errors={errors} />
+          </ErrorBoundary>
+        </div>
+        <div hidden={page !== 'models'}>
+          <ErrorBoundary name="models" title="模型库页面渲染异常">
+            <Models {...common} onUse={useModel} error={errors.models} />
+          </ErrorBoundary>
+        </div>
+        <div hidden={page !== 'gallery'}>
+          <ErrorBoundary name="gallery" title="图库页面渲染异常">
+            <Gallery {...common} active={page === 'gallery'} />
+          </ErrorBoundary>
+        </div>
       </main>
 
       <nav className="bottom-nav" aria-label="主导航">

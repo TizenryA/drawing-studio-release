@@ -177,6 +177,7 @@ class CuLedger:
             self.end_session(s, reason='superseded', ended_at=ts)
 
         prior = self._prior_rate(gpu_u)
+        sb_val = _finite(start_balance, None)
         session = {
             'session_id': uuid.uuid4().hex[:12],
             'scope': s,
@@ -186,7 +187,7 @@ class CuLedger:
             'endpoint': endpoint,
             'started_at': ts,
             'last_tick_ts': ts,
-            'start_balance': _finite(start_balance, None) if start_balance is not None else None,
+            'start_balance': sb_val,
             'session_cu_allocated': 0.0,
             'session_cu_estimated': 0.0,
             'measured_rate': None,
@@ -195,37 +196,30 @@ class CuLedger:
         }
         st['active_session'] = session
 
-        if start_balance is not None and math.isfinite(float(start_balance)):
-            accounts = self.data.setdefault('accounts', {})
-            other_active = any(
-                sc != s
-                and isinstance(self._scope_state(sc).get('active_session'), dict)
-                and self._scope_state(sc)['active_session'].get('account_id') == aid
-                for sc in VALID_SCOPES
-            )
+        accounts = self.data.setdefault('accounts', {})
+        other_active = any(
+            sc != s
+            and isinstance(self._scope_state(sc).get('active_session'), dict)
+            and self._scope_state(sc)['active_session'].get('account_id') == aid
+            and bool(self._scope_state(sc)['active_session'].get('endpoint'))
+            for sc in VALID_SCOPES
+        )
+        if sb_val is not None:
             acct = accounts.get(aid)
             if not other_active or not isinstance(acct, dict) or acct.get('last_balance') is None:
                 accounts[aid] = {
-                    'last_balance': float(start_balance),
+                    'last_balance': sb_val,
                     'last_ts': ts,
                     'consumption_rate': 0.0,
                     'assignments_count': None,
                 }
-        else:
-            accounts = self.data.setdefault('accounts', {})
-            other_active = any(
-                sc != s
-                and isinstance(self._scope_state(sc).get('active_session'), dict)
-                and self._scope_state(sc)['active_session'].get('account_id') == aid
-                for sc in VALID_SCOPES
-            )
-            if not other_active and aid in accounts:
-                accounts[aid] = {
-                    'last_balance': None,
-                    'last_ts': ts,
-                    'consumption_rate': 0.0,
-                    'assignments_count': None,
-                }
+        elif not other_active and aid in accounts:
+            accounts[aid] = {
+                'last_balance': None,
+                'last_ts': ts,
+                'consumption_rate': 0.0,
+                'assignments_count': None,
+            }
         self._persist()
         return dict(session)
 

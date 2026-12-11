@@ -1,6 +1,8 @@
 """Password login and revocable bearer keys for a single owner."""
+import asyncio
 import hashlib
 import hmac
+import math
 import secrets
 import time
 from fastapi import HTTPException
@@ -19,11 +21,35 @@ def password_hash(password, salt=None):
     return salt + ':' + hashlib.scrypt(password.encode(), salt=salt.encode(), n=16384, r=8, p=1).hex()
 
 
+async def password_hash_async(password, salt=None):
+    return await asyncio.to_thread(password_hash, password, salt)
+
+
 class Auth:
     def __init__(self, db):
         self.db = db
         self.sessions = {}
         self._login_failures = {}
+        self._load_sessions()
+
+    def _load_sessions(self):
+        if not hasattr(self.db, 'list'):
+            return
+        now = time.time()
+        for row in self.db.list('sessions'):
+            if not isinstance(row, dict):
+                continue
+            sid = str(row.get('id') or '').strip()
+            if not sid:
+                continue
+            try:
+                exp = float(row.get('expires_at') or 0)
+            except (TypeError, ValueError):
+                exp = 0.0
+            if exp > now:
+                self.sessions[sid] = exp
+            elif hasattr(self.db, 'delete'):
+                self.db.delete('sessions', sid)
 
     def _prune_failures(self, client_ip, now):
         cutoff = now - LOGIN_RATE_LIMIT_WINDOW
@@ -40,37 +66,59 @@ class Auth:
 
     def check_login_rate_limit(self, client_ip):
         ip = str(client_ip or '').strip() or 'unknown'
-        recent = self._prune_failures(ip, time.time())
+        now = time.time()
+        recent = self._prune_failures(ip, now)
         if len(recent) >= LOGIN_RATE_LIMIT_MAX_FAILURES:
-            raise HTTPException(429, '登录尝试过于频繁，请稍后再试')
+            oldest = min(recent)
+            retry_after = max(1, math.ceil(oldest + LOGIN_RATE_LIMIT_WINDOW - now))
+            raise HTTPException(
+                429,
+                '登录尝试过于频繁，请稍后再试',
+                headers={'Retry-After': str(retry_after)},
+            )
 
     def issue_session(self, ttl=86400 * 30):
         now = time.time()
         for k, exp in list(self.sessions.items()):
             if exp <= now:
                 self.sessions.pop(k, None)
+                if hasattr(self.db, 'delete'):
+                    self.db.delete('sessions', k)
         token = secrets.token_urlsafe(32)
-        self.sessions[digest(token)] = now + ttl
+        token_hash = digest(token)
+        exp = now + ttl
+        self.sessions[token_hash] = exp
+        if hasattr(self.db, 'save'):
+            self.db.save('sessions', {'id': token_hash, 'expires_at': exp})
         return token
+
+    def revoke_session(self, token):
+        if not isinstance(token, str) or not token:
+            return
+        token_hash = digest(token)
+        self.sessions.pop(token_hash, None)
+        if hasattr(self.db, 'delete'):
+            self.db.delete('sessions', token_hash)
 
     def invalidate_sessions(self):
         self.sessions.clear()
+        if hasattr(self.db, 'list') and hasattr(self.db, 'delete'):
+            for row in list(self.db.list('sessions')):
+                if isinstance(row, dict) and row.get('id'):
+                    self.db.delete('sessions', row['id'])
 
     def has_session_token(self, token):
         return bool(isinstance(token, str) and token and self.sessions.get(digest(token), 0) > time.time())
 
-    def login(self, password, *, client_ip=None):
+    def _begin_login(self, client_ip):
         ip = (str(client_ip).strip() or 'unknown') if client_ip is not None else None
         if ip is not None:
             self.check_login_rate_limit(ip)
         settings = self.db.get('settings', 'main') or {}
         saved = settings.get('password_hash', '')
-        ok = bool(
-            isinstance(password, str)
-            and saved
-            and ':' in saved
-            and hmac.compare_digest(password_hash(password, saved.split(':', 1)[0]), saved)
-        )
+        return ip, saved
+
+    def _finish_login(self, ok, ip):
         if not ok:
             if ip is not None:
                 now = time.time()
@@ -80,6 +128,24 @@ class Auth:
         if ip is not None:
             self._login_failures.pop(ip, None)
         return self.issue_session()
+
+    def login(self, password, *, client_ip=None):
+        ip, saved = self._begin_login(client_ip)
+        ok = bool(
+            isinstance(password, str)
+            and saved
+            and ':' in saved
+            and hmac.compare_digest(password_hash(password, saved.split(':', 1)[0]), saved)
+        )
+        return self._finish_login(ok, ip)
+
+    async def login_async(self, password, *, client_ip=None):
+        ip, saved = self._begin_login(client_ip)
+        ok = False
+        if isinstance(password, str) and saved and ':' in saved:
+            candidate = await password_hash_async(password, saved.split(':', 1)[0])
+            ok = hmac.compare_digest(candidate, saved)
+        return self._finish_login(ok, ip)
 
     def check(self, request):
         session = request.cookies.get('drawing_session', '')

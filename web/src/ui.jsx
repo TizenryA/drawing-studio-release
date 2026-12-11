@@ -94,6 +94,61 @@ export function Cover({ src, name, className = '' }) {
 
 const modalStack = [];
 let savedScrollOverflow = null;
+const FOCUSABLE_SELECTOR = [
+  'button:not([disabled])',
+  'a[href]',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"]):not([disabled])',
+].join(',');
+
+export function getFocusableElements(container) {
+  if (!container?.querySelectorAll) return [];
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(el => {
+    if (el.hidden || el.getAttribute?.('aria-hidden') === 'true') return false;
+    if ('offsetParent' in el && el.offsetParent === null) {
+      const style = typeof window !== 'undefined' && window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.position !== 'fixed') {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+export class ErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error: error || new Error('页面渲染异常') };
+  }
+
+  componentDidCatch(error, info) {
+    console.error(`[ErrorBoundary${this.props.name ? `:${this.props.name}` : ''}]`, error, info);
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="panel" role="alert">
+          <div className="error" style={{ marginBottom: 12 }}>
+            <AlertCircle size={17} />
+            <span>{this.props.title || '页面渲染发生异常'}：{this.state.error?.message || '未知错误'}</span>
+          </div>
+          <div className="row" style={{ gap: '8px' }}>
+            <Button primary onClick={() => this.setState({ error: null })}>重试渲染</Button>
+            <Button onClick={() => window.location.reload()}>刷新页面</Button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 
 export function Modal({ title, onClose, children, wide = false, className = '' }) {
@@ -125,7 +180,7 @@ export function Modal({ title, onClose, children, wide = false, className = '' }
         return;
       }
       if (e.key === 'Tab') {
-        const a = ref.current?.querySelectorAll('button:not([disabled]),a[href],input,select,textarea,[tabindex="0"]');
+        const a = getFocusableElements(ref.current);
         if (!a?.length) return;
         const first = a[0];
         const last = a[a.length - 1];

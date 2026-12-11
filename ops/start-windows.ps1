@@ -48,8 +48,21 @@ if (-not $PyExe) {
 if ($Proxy -and $Proxy.Trim() -ne "") {
     $env:HTTP_PROXY = $Proxy.Trim()
     $env:HTTPS_PROXY = $Proxy.Trim()
-    $env:NO_PROXY = "127.0.0.1,localhost,::1"
-    $env:no_proxy = "127.0.0.1,localhost,::1"
+    $mergedNoProxy = [System.Collections.Generic.List[string]]::new()
+    $seenNoProxy = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($rawList in @($env:NO_PROXY, $env:no_proxy, "127.0.0.1,localhost,::1")) {
+        if ($rawList) {
+            foreach ($entry in ($rawList -split ",")) {
+                $trimmed = $entry.Trim()
+                if ($trimmed -and $seenNoProxy.Add($trimmed)) {
+                    $mergedNoProxy.Add($trimmed)
+                }
+            }
+        }
+    }
+    $noProxyJoined = ($mergedNoProxy -join ",")
+    $env:NO_PROXY = $noProxyJoined
+    $env:no_proxy = $noProxyJoined
     Write-Host "[Drawing Studio] 已启用代理: $($Proxy.Trim())" -ForegroundColor Yellow
 }
 
@@ -127,28 +140,44 @@ Write-Host "  按 Ctrl+C 可停止服务" -ForegroundColor Green
 Write-Host "============================================================" -ForegroundColor Green
 Write-Host ""
 
-if (-not $NoBrowser) {
-    $HealthUrl = "${Url}/api/health"
-    Start-Job -ScriptBlock {
-        param($CheckUrl, $OpenUrl)
-        $env:HTTP_PROXY = ""
-        $env:HTTPS_PROXY = ""
-        $env:NO_PROXY = "127.0.0.1,localhost,::1"
-        $env:no_proxy = "127.0.0.1,localhost,::1"
+$env:DRAWING_PRINT_INITIAL_PASSWORD = "1"
+$ErrorActionPreference = "Continue"
+$ProbeHost = if ($BindHost -in @("0.0.0.0", "::", "[::]")) { "127.0.0.1" } else { $BindHost }
+$BrowserUrl = "http://${ProbeHost}:${Port}"
+$HealthUrl = "${BrowserUrl}/api/health"
+$UvicornArgs = "-m uvicorn backend.main:app --host `"$BindHost`" --port $Port"
+$ServerProc = Start-Process -FilePath $VenvPython -ArgumentList $UvicornArgs -WorkingDirectory $RepoRoot -NoNewWindow -PassThru
+try {
+    if (-not $NoBrowser) {
         for ($i = 0; $i -lt 45; $i++) {
+            if ($ServerProc.HasExited) {
+                break
+            }
             try {
-                $resp = Invoke-WebRequest -Uri $CheckUrl -UseBasicParsing -TimeoutSec 2
-                if ($resp.StatusCode -eq 200) {
-                    Start-Process $OpenUrl | Out-Null
+                $req = [System.Net.WebRequest]::Create($HealthUrl)
+                $req.Proxy = $null
+                $req.Timeout = 2000
+                $resp = $req.GetResponse()
+                $code = [int]$resp.StatusCode
+                $resp.Close()
+                if ($code -eq 200) {
+                    Start-Process $BrowserUrl | Out-Null
                     break
                 }
             } catch {}
             Start-Sleep -Seconds 1
         }
-    } -ArgumentList $HealthUrl, $Url | Out-Null
+    }
+    while (-not $ServerProc.HasExited) {
+        $ServerProc.WaitForExit(300) | Out-Null
+    }
+    $ServerProc.WaitForExit()
+    exit $ServerProc.ExitCode
+} finally {
+    if ($ServerProc -and -not $ServerProc.HasExited) {
+        try {
+            $ServerProc.Kill()
+            $ServerProc.WaitForExit(3000) | Out-Null
+        } catch {}
+    }
 }
-
-$env:DRAWING_PRINT_INITIAL_PASSWORD = "1"
-$ErrorActionPreference = "Continue"
-& $VenvPython -m uvicorn backend.main:app --host $BindHost --port $Port
-exit $LASTEXITCODE

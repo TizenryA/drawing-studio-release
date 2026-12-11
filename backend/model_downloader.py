@@ -52,7 +52,7 @@ KIND_ALIASES = {
 }
 MAX_STORED_JOBS = 200
 MAX_REDIRECTS = 10
-USER_AGENT = 'Mozilla/5.0 (DrawingStudio/1.1.1)'
+USER_AGENT = 'Mozilla/5.0 (DrawingStudio/1.1.2)'
 
 
 def _resolve_default_chunk_bytes() -> int:
@@ -161,7 +161,7 @@ def _validate_colab_url(target_url):
 
 def upstream_headers_for(target_url, offset=0):
     host = (urlsplit(target_url).hostname or '').lower()
-    hdrs = {'User-Agent': 'Mozilla/5.0 (DrawingStudio-Colab/1.1.1)'}
+    hdrs = {'User-Agent': 'Mozilla/5.0 (DrawingStudio-Colab/1.1.2)'}
     if hf_token and host in {'huggingface.co', 'www.huggingface.co', 'hf-mirror.com'}:
         hdrs['Authorization'] = 'Bearer ' + hf_token
     if civitai_token and host in {'civitai.com', 'www.civitai.com'}:

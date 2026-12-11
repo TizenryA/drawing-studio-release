@@ -214,7 +214,7 @@ def _alive(pid: int) -> bool:
                 if line.startswith('State:'):
                     if line.split(':', 1)[1].strip().startswith('Z'):
                         try:
-                            os.waitpid(pid, os.WNOHANG)
+                            os.waitpid(pid, getattr(os, 'WNOHANG', 1))
                         except OSError:
                             pass
                         return False

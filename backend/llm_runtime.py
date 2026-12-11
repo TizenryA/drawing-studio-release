@@ -12,6 +12,7 @@ import random
 import re
 import time
 import uuid
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urlencode
@@ -47,6 +48,11 @@ _ACTIVE_LLM_STATES = {
 
 MAX_PROXY_KERNELS = 4
 PROXY_KERNEL_VERIFIED_TTL = 30.0
+PAYLOAD_ZLIB_MIN_BYTES = 4096
+REMOTE_PAYLOAD_THRESHOLD_BYTES = 1_500_000
+REMOTE_PAYLOAD_CHUNK_BYTES = 750_000
+STREAM_QUEUE_MAXSIZE = 128
+SSE_KEEPALIVE_INTERVAL = 15.0
 NINFER_PROFILE_REQUIRED_GPU = {
     'l4_sm89': 'L4',
     'g4_sm120a': 'G4',
@@ -373,8 +379,22 @@ DEFAULT_LLM_CONFIG = {
 }
 
 HTTP_PROXY_CODE = '''
-import base64 as _b64, json as _json, requests as _requests
-_d = _json.loads(_b64.b64decode(PAYLOAD))
+import base64 as _b64, json as _json, os as _os, requests as _requests, zlib as _zlib
+_payload_path = globals().get('PAYLOAD_PATH')
+if _payload_path:
+    try:
+        with open(_payload_path, 'rb') as _pf:
+            _raw_spec = _pf.read()
+    finally:
+        try:
+            _os.unlink(_payload_path)
+        except OSError:
+            pass
+else:
+    _raw_spec = _b64.b64decode(PAYLOAD)
+if globals().get('PAYLOAD_ZLIB'):
+    _raw_spec = _zlib.decompress(_raw_spec)
+_d = _json.loads(_raw_spec)
 _u = 'http://127.0.0.1:18080/' + _d['path'].lstrip('/')
 _r = _requests.request(
     _d['method'],
@@ -393,8 +413,22 @@ print('LLM_HTTP:' + _json.dumps({
 '''
 
 STREAM_PROXY_CODE = '''
-import base64 as _b64, json as _json, requests as _requests
-_d = _json.loads(_b64.b64decode(PAYLOAD))
+import base64 as _b64, json as _json, os as _os, requests as _requests, zlib as _zlib
+_payload_path = globals().get('PAYLOAD_PATH')
+if _payload_path:
+    try:
+        with open(_payload_path, 'rb') as _pf:
+            _raw_spec = _pf.read()
+    finally:
+        try:
+            _os.unlink(_payload_path)
+        except OSError:
+            pass
+else:
+    _raw_spec = _b64.b64decode(PAYLOAD)
+if globals().get('PAYLOAD_ZLIB'):
+    _raw_spec = _zlib.decompress(_raw_spec)
+_d = _json.loads(_raw_spec)
 _u = 'http://127.0.0.1:18080/' + _d['path'].lstrip('/')
 with _requests.request(
     _d['method'],
@@ -413,6 +447,69 @@ with _requests.request(
             print('LLM_DATA:' + _b64.b64encode(_chunk).decode('ascii'), flush=True)
 print('LLM_END', flush=True)
 '''
+
+
+def _encode_proxy_payload(spec: dict) -> tuple[bytes, bool]:
+    raw = json.dumps(spec).encode('utf-8')
+    if len(raw) >= PAYLOAD_ZLIB_MIN_BYTES:
+        compressed = zlib.compress(raw, level=1)
+        if len(compressed) < len(raw):
+            return compressed, True
+    return raw, False
+
+
+class _StreamBody:
+    """Bounded SSE-keepalive async byte iterator with eager pump cancellation on aclose()."""
+
+    def __init__(
+        self,
+        chunk_queue: asyncio.Queue,
+        pump_task: asyncio.Task,
+        *,
+        content_type: str,
+        keepalive_interval: float | None = None,
+    ):
+        self._queue = chunk_queue
+        self._pump_task = pump_task
+        self._is_sse = 'text/event-stream' in (content_type or '').lower()
+        self._keepalive = float(SSE_KEEPALIVE_INTERVAL if keepalive_interval is None else keepalive_interval)
+        self._saw_eof = False
+        self._closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._closed or self._saw_eof:
+            raise StopAsyncIteration
+        while True:
+            try:
+                if self._is_sse:
+                    chunk = await asyncio.wait_for(self._queue.get(), timeout=self._keepalive)
+                else:
+                    chunk = await self._queue.get()
+            except asyncio.TimeoutError:
+                if self._pump_task.done() and self._queue.empty():
+                    self._saw_eof = True
+                    await self.aclose()
+                    raise StopAsyncIteration from None
+                return b': keep-alive\n\n'
+            if chunk is None:
+                self._saw_eof = True
+                await self.aclose()
+                raise StopAsyncIteration
+            return chunk
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if not self._saw_eof and not self._pump_task.done():
+                self._pump_task.cancel()
+            await asyncio.gather(self._pump_task, return_exceptions=True)
+        except BaseException:
+            pass
 
 
 def _pack(message: dict) -> bytes:
@@ -2075,6 +2172,70 @@ class LlmRuntime:
         finally:
             await self._close_slot_ws(slot)
 
+    async def _cleanup_remote_payload(self, slot: dict, url: str, token: str, remote_path: str | None) -> None:
+        if not remote_path or not isinstance(slot, dict):
+            return
+        cleanup_code = (
+            'import os as _os\n'
+            'try:\n'
+            f'    _os.unlink({remote_path!r})\n'
+            'except OSError:\n'
+            '    pass\n'
+        )
+        try:
+            await self._run_proxy_cell_slot(slot, url, token, cleanup_code, timeout=15.0)
+        except Exception:
+            pass
+
+    async def _prepare_proxy_code(
+        self,
+        slot: dict,
+        url: str,
+        token: str,
+        raw_payload: bytes,
+        use_zlib: bool,
+        template: str,
+    ) -> tuple[str, str | None]:
+        if len(raw_payload) <= REMOTE_PAYLOAD_THRESHOLD_BYTES:
+            encoded = base64.b64encode(raw_payload).decode('ascii')
+            code = (
+                f'PAYLOAD = {encoded!r}\n'
+                f'PAYLOAD_ZLIB = {use_zlib!r}\n'
+                'PAYLOAD_PATH = None\n'
+                + template
+            )
+            return code, None
+
+        remote_path = f'/tmp/ds_llm_payload_{uuid.uuid4().hex}.bin'
+        chunk_size = max(1, int(REMOTE_PAYLOAD_CHUNK_BYTES))
+        wrote_any = False
+        try:
+            for offset in range(0, len(raw_payload), chunk_size):
+                part_b64 = base64.b64encode(raw_payload[offset:offset + chunk_size]).decode('ascii')
+                mode = 'wb' if offset == 0 else 'ab'
+                write_code = (
+                    'import base64 as _b64\n'
+                    f'with open({remote_path!r}, {mode!r}) as _pf:\n'
+                    f'    _pf.write(_b64.b64decode({part_b64!r}))\n'
+                )
+                chunk_res = await self._run_proxy_cell_slot(slot, url, token, write_code, timeout=30.0)
+                wrote_any = True
+                if chunk_res.get('executionError'):
+                    err = chunk_res['executionError']
+                    raise AdapterError(f"LLM 分片写入失败：{err.get('value') or err.get('name')}")
+        except Exception:
+            if wrote_any:
+                await self._cleanup_remote_payload(slot, url, token, remote_path)
+            raise
+
+        code = (
+            'PAYLOAD = None\n'
+            f'PAYLOAD_ZLIB = {use_zlib!r}\n'
+            f'PAYLOAD_PATH = {remote_path!r}\n'
+            + template
+        )
+        return code, remote_path
+
     async def proxy_http(self, method: str, path: str, *, payload: dict | None = None, query: dict | None = None, headers: dict | None = None, timeout: float = 300.0) -> tuple[int, dict, bytes]:
         if self.handle.get('state') != 'ready':
             raise AdapterError('大模型服务未就绪，请先在「大模型」页启动 GPU')
@@ -2091,15 +2252,18 @@ class LlmRuntime:
                 'headers': headers or {},
                 'timeout': float(timeout),
             }
-            encoded = base64.b64encode(json.dumps(spec).encode('utf-8')).decode('ascii')
-            code = f'PAYLOAD = {encoded!r}\n' + HTTP_PROXY_CODE
+            raw_payload, use_zlib = _encode_proxy_payload(spec)
             async with self._proxy_sem:
                 res = None
                 for attempt in range(2):
                     slot = await self._acquire_proxy_slot(url, token)
                     healthy = False
                     sent = False
+                    remote_path = None
                     try:
+                        code, remote_path = await self._prepare_proxy_code(
+                            slot, url, token, raw_payload, use_zlib, HTTP_PROXY_CODE,
+                        )
                         session = slot.get('session') or uuid.uuid4().hex
                         slot['session'] = session
                         msgid = uuid.uuid4().hex
@@ -2143,8 +2307,12 @@ class LlmRuntime:
                         healthy = error is None
                         break
                     except asyncio.CancelledError:
+                        if remote_path and not sent:
+                            await asyncio.shield(self._cleanup_remote_payload(slot, url, token, remote_path))
                         raise
                     except Exception:
+                        if remote_path and not sent:
+                            await asyncio.shield(self._cleanup_remote_payload(slot, url, token, remote_path))
                         if sent or attempt == 1:
                             raise
                         await asyncio.shield(self._release_proxy_slot(slot, healthy=False, url=url, token=token, allow_prewarm=False))
@@ -2166,7 +2334,7 @@ class LlmRuntime:
             self._active_requests = max(0, self._active_requests - 1)
 
     async def open_stream(self, method: str, path: str, *, payload: dict | None = None, headers: dict | None = None, timeout: float = 600.0):
-        """Start streaming an OpenAI request via keep-alive proxy WS; returns (status, content_type, byte_async_gen)."""
+        """Start streaming an OpenAI request via keep-alive proxy WS; returns (status, content_type, _StreamBody)."""
         if self.handle.get('state') != 'ready':
             raise AdapterError('大模型服务未就绪，请先在「大模型」页启动 GPU')
 
@@ -2178,8 +2346,7 @@ class LlmRuntime:
             'headers': headers or {},
             'timeout': float(timeout),
         }
-        encoded = base64.b64encode(json.dumps(spec).encode('utf-8')).decode('ascii')
-        code = f'PAYLOAD = {encoded!r}\n' + STREAM_PROXY_CODE
+        raw_payload, use_zlib = _encode_proxy_payload(spec)
 
         await self._proxy_sem.acquire()
         sem_released = False
@@ -2194,7 +2361,7 @@ class LlmRuntime:
         self._active_requests += 1
         self._request_count += 1
 
-        chunk_queue: asyncio.Queue = asyncio.Queue()
+        chunk_queue: asyncio.Queue = asyncio.Queue(maxsize=STREAM_QUEUE_MAXSIZE)
         loop = asyncio.get_running_loop()
         head_future = loop.create_future()
 
@@ -2206,22 +2373,26 @@ class LlmRuntime:
                 for attempt in range(2):
                     if slot is None:
                         slot = await self._acquire_proxy_slot(url, token)
-                    session = slot.get('session') or uuid.uuid4().hex
-                    slot['session'] = session
-                    msgid = uuid.uuid4().hex
-                    message = {
-                        'header': {
-                            'msg_id': msgid, 'session': session, 'username': 'drawing-studio-llm-stream',
-                            'date': datetime.now(timezone.utc).isoformat(), 'msg_type': 'execute_request', 'version': '5.3',
-                        },
-                        'parent_header': {}, 'metadata': {}, 'channel': 'shell',
-                        'content': {'code': code, 'silent': False, 'store_history': False, 'user_expressions': {}, 'allow_stdin': False, 'stop_on_error': True},
-                    }
                     buf = ''
                     reply = False
                     idle = False
                     sent = False
+                    remote_path = None
                     try:
+                        code, remote_path = await self._prepare_proxy_code(
+                            slot, url, token, raw_payload, use_zlib, STREAM_PROXY_CODE,
+                        )
+                        session = slot.get('session') or uuid.uuid4().hex
+                        slot['session'] = session
+                        msgid = uuid.uuid4().hex
+                        message = {
+                            'header': {
+                                'msg_id': msgid, 'session': session, 'username': 'drawing-studio-llm-stream',
+                                'date': datetime.now(timezone.utc).isoformat(), 'msg_type': 'execute_request', 'version': '5.3',
+                            },
+                            'parent_header': {}, 'metadata': {}, 'channel': 'shell',
+                            'content': {'code': code, 'silent': False, 'store_history': False, 'user_expressions': {}, 'allow_stdin': False, 'stop_on_error': True},
+                        }
                         async with asyncio.timeout(timeout + 30.0):
                             ws = await self._ensure_slot_ws(slot, url, token)
                             await ws.send(_pack(message))
@@ -2264,8 +2435,12 @@ class LlmRuntime:
                             healthy = False
                         break
                     except asyncio.CancelledError:
+                        if remote_path and not sent:
+                            await asyncio.shield(self._cleanup_remote_payload(slot, url, token, remote_path))
                         raise
                     except Exception:
+                        if remote_path and not sent:
+                            await asyncio.shield(self._cleanup_remote_payload(slot, url, token, remote_path))
                         if sent or attempt == 1:
                             raise
                         bad_slot = slot
@@ -2294,7 +2469,16 @@ class LlmRuntime:
                     sem_released = True
                     self._proxy_sem.release()
                 try:
-                    await chunk_queue.put(None)
+                    chunk_queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    try:
+                        chunk_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                    try:
+                        chunk_queue.put_nowait(None)
+                    except BaseException:
+                        pass
                 except BaseException:
                     pass
 
@@ -2307,20 +2491,4 @@ class LlmRuntime:
             await asyncio.gather(pump_task, return_exceptions=True)
             raise
 
-        async def _iter_bytes():
-            saw_eof = False
-            try:
-                while True:
-                    chunk = await chunk_queue.get()
-                    if chunk is None:
-                        saw_eof = True
-                        break
-                    yield chunk
-            finally:
-                if saw_eof:
-                    await asyncio.gather(pump_task, return_exceptions=True)
-                elif not pump_task.done():
-                    pump_task.cancel()
-                    await asyncio.gather(pump_task, return_exceptions=True)
-
-        return status_code, content_type, _iter_bytes()
+        return status_code, content_type, _StreamBody(chunk_queue, pump_task, content_type=content_type)

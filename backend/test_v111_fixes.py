@@ -412,13 +412,15 @@ class V111FixesTests(unittest.IsolatedAsyncioTestCase):
 
         for mod in (boot, llm_boot):
             wait_calls = []
+            wnohang = getattr(os, 'WNOHANG', 1)
             with (
                 patch.object(mod.os, 'kill', return_value=None),
+                patch.object(mod.os, 'WNOHANG', wnohang, create=True),
                 patch.object(mod.os, 'waitpid', side_effect=lambda pid, flags: wait_calls.append((pid, flags)) or (pid, 0)),
                 patch('builtins.open', make_open('Name:\tpython3\nState:\tZ (zombie)\n')),
             ):
                 self.assertFalse(mod._alive(4242))
-            self.assertEqual(wait_calls, [(4242, os.WNOHANG)])
+            self.assertEqual(wait_calls, [(4242, wnohang)])
 
             with (
                 patch.object(mod.os, 'kill', return_value=None),
@@ -513,7 +515,7 @@ class V111FixesTests(unittest.IsolatedAsyncioTestCase):
 
             dest = root / 'model.bin'
             partial = root / 'model.bin.part'
-            partial.write_bytes(b'oversized-stale-partial' * 1000)
+            partial.write_bytes(b'stale-part' * 10)
             (root / 'model.bin.part.json').write_text(json.dumps({
                 'id': 'file-id-1',
                 'size': str(len(payload)),

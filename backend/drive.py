@@ -40,6 +40,38 @@ class Drive:
         self._project_folders = {}
         self.data = Path(os.environ.get('DRAWING_DATA', str(ROOT / 'data')))
         self._download_locks: dict[str, asyncio.Lock] = {}
+        self._clients: dict[tuple[int, str], tuple[httpx.AsyncClient, type]] = {}
+
+    def _get_client(self, profile: str = 'api') -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        key = (id(loop), profile)
+        client_cls = httpx.AsyncClient
+        cached = self._clients.get(key)
+        if cached is not None:
+            client, cached_cls = cached
+            if cached_cls is client_cls and not getattr(client, 'is_closed', False):
+                return client
+        for stale_key in [k for k in list(self._clients) if k[0] != id(loop)]:
+            self._clients.pop(stale_key, None)
+        if profile == 'download':
+            client = client_cls(timeout=httpx.Timeout(120, read=180), follow_redirects=True)
+        elif profile == 'text':
+            client = client_cls(timeout=httpx.Timeout(60, read=60), follow_redirects=True)
+        else:
+            client = client_cls(timeout=120, follow_redirects=False)
+        self._clients[key] = (client, client_cls)
+        return client
+
+    async def aclose(self):
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client, _ in clients:
+            close_fn = getattr(client, 'aclose', None)
+            if callable(close_fn) and not getattr(client, 'is_closed', False):
+                try:
+                    await close_fn()
+                except Exception:
+                    pass
 
     def _path_lock(self, dest: Path) -> asyncio.Lock:
         key = str(dest.resolve(strict=False))
@@ -69,8 +101,8 @@ class Drive:
         token = await self.oauth.token()
         for attempt in range(4):
             try:
-                async with httpx.AsyncClient(timeout=120, follow_redirects=False) as client:
-                    r = await client.request(method, url, headers={**headers, 'Authorization': 'Bearer ' + token}, **kwargs)
+                client = self._get_client('api')
+                r = await client.request(method, url, headers={**headers, 'Authorization': 'Bearer ' + token}, **kwargs)
             except httpx.HTTPError:
                 # Never replay file-creation POST after an ambiguous response.
                 if method != 'GET':
@@ -268,57 +300,75 @@ class Drive:
     async def download(self, ident, dest):
         ident, dest = file_id(ident), Path(dest)
         async with self._path_lock(dest):
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(dest.parent.mkdir, parents=True, exist_ok=True)
             if dest.is_symlink():
                 raise AdapterError('下载目标不得为符号链接')
             meta = await self.metadata(ident)
             expected = int(meta.get('size') or 0)
             checksum = meta.get('md5Checksum')
-            if dest.is_file() and dest.stat().st_size == expected and (not checksum or await asyncio.to_thread(_digest, dest) == checksum):
+            if dest.is_file() and (await asyncio.to_thread(dest.stat)).st_size == expected and (not checksum or await asyncio.to_thread(_digest, dest) == checksum):
                 return str(dest)
             partial = dest.with_name(dest.name + '.part')
             marker = partial.with_name(partial.name + '.json')
             fingerprint = {k: meta.get(k) for k in ('id', 'size', 'modifiedTime', 'md5Checksum')}
-            try:
-                previous = json.loads(marker.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                previous = None
-            if previous != fingerprint:
-                partial.unlink(missing_ok=True)
-            if partial.is_symlink():
-                raise AdapterError('临时下载文件不得为符号链接')
-            private_json(marker, fingerprint)
+
+            def _sync_prepare_marker():
+                try:
+                    previous = json.loads(marker.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    previous = None
+                if previous != fingerprint:
+                    partial.unlink(missing_ok=True)
+                if partial.is_symlink():
+                    raise AdapterError('临时下载文件不得为符号链接')
+                private_json(marker, fingerprint)
+
+            await asyncio.to_thread(_sync_prepare_marker)
             for attempt in range(5):
-                offset = partial.stat().st_size if partial.exists() else 0
+                offset = (await asyncio.to_thread(partial.stat)).st_size if partial.exists() else 0
+                if expected > 0 and offset == expected:
+                    if not checksum or await asyncio.to_thread(_digest, partial) == checksum:
+                        await asyncio.to_thread(partial.replace, dest)
+                        await asyncio.to_thread(marker.unlink, missing_ok=True)
+                        return str(dest)
+                    await asyncio.to_thread(partial.unlink, missing_ok=True)
+                    offset = 0
+                elif expected > 0 and offset > expected:
+                    await asyncio.to_thread(partial.unlink, missing_ok=True)
+                    offset = 0
+
                 token = await self.oauth.token(force=attempt > 0)
                 try:
-                    async with httpx.AsyncClient(timeout=httpx.Timeout(120, read=180), follow_redirects=True) as client:
-                        async with client.stream('GET', API + '/files/' + ident, params={'alt': 'media', 'supportsAllDrives': 'true'},
-                            headers={'Authorization': 'Bearer ' + token, **({'Range': f'bytes={offset}-'} if offset else {})}) as r:
-                            if r.status_code in (401, 429, 500, 502, 503, 504):
-                                await asyncio.sleep(2 ** attempt)
+                    client = self._get_client('download')
+                    async with client.stream('GET', API + '/files/' + ident, params={'alt': 'media', 'supportsAllDrives': 'true'},
+                        headers={'Authorization': 'Bearer ' + token, **({'Range': f'bytes={offset}-'} if offset else {})}) as r:
+                        if r.status_code in (401, 429, 500, 502, 503, 504):
+                            await asyncio.sleep(2 ** attempt)
+                            continue
+                        if r.status_code == 416 and offset:
+                            await asyncio.to_thread(partial.unlink, missing_ok=True)
+                            if attempt < 4:
                                 continue
-                            if r.status_code == 416 and offset:
-                                partial.unlink(missing_ok=True)
-                                if attempt < 4:
-                                    continue
-                                raise AdapterError('Drive下载失败（HTTP 416）')
-                            if r.status_code not in (200, 206):
-                                raise AdapterError(f'Drive下载失败（HTTP {r.status_code}）')
-                            if r.status_code == 206 and not r.headers.get('content-range', '').startswith(f'bytes {offset}-'):
-                                raise AdapterError('Drive断点响应偏移不符')
-                            if r.status_code == 200:
-                                offset = 0
-                            with partial.open('ab' if offset else 'wb') as out:
-                                async for chunk in r.aiter_bytes(1024 * 1024):
-                                    out.write(chunk)
-                    if expected and partial.stat().st_size != expected:
+                            raise AdapterError('Drive下载失败（HTTP 416）')
+                        if r.status_code not in (200, 206):
+                            raise AdapterError(f'Drive下载失败（HTTP {r.status_code}）')
+                        if r.status_code == 206 and not r.headers.get('content-range', '').startswith(f'bytes {offset}-'):
+                            raise AdapterError('Drive断点响应偏移不符')
+                        if r.status_code == 200:
+                            offset = 0
+                        out = await asyncio.to_thread(partial.open, 'ab' if offset else 'wb')
+                        try:
+                            async for chunk in r.aiter_bytes(1024 * 1024):
+                                await asyncio.to_thread(out.write, chunk)
+                        finally:
+                            await asyncio.to_thread(out.close)
+                    if expected and (await asyncio.to_thread(partial.stat)).st_size != expected:
                         raise httpx.ReadError('incomplete')
                     if checksum and await asyncio.to_thread(_digest, partial) != checksum:
-                        partial.unlink(missing_ok=True)
+                        await asyncio.to_thread(partial.unlink, missing_ok=True)
                         raise httpx.ReadError('checksum')
-                    partial.replace(dest)
-                    marker.unlink(missing_ok=True)
+                    await asyncio.to_thread(partial.replace, dest)
+                    await asyncio.to_thread(marker.unlink, missing_ok=True)
                     return str(dest)
                 except httpx.HTTPError:
                     if attempt == 4:
@@ -445,24 +495,24 @@ class Drive:
         for attempt in range(4):
             token = await self.oauth.token(force=attempt > 0)
             try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(60, read=60), follow_redirects=True) as client:
-                    async with client.stream(
-                        'GET',
-                        API + '/files/' + ident,
-                        params={'alt': 'media', 'supportsAllDrives': 'true'},
-                        headers={'Authorization': 'Bearer ' + token},
-                    ) as r:
-                        if r.status_code in (401, 429, 500, 502, 503, 504) and attempt < 3:
-                            await asyncio.sleep(2 ** attempt)
-                            continue
-                        if r.status_code >= 400:
-                            raise AdapterError(f'Drive读取文件失败（HTTP {r.status_code}）')
-                        buf = bytearray()
-                        async for chunk in r.aiter_bytes(256 * 1024):
-                            buf.extend(chunk)
-                            if len(buf) > max_bytes:
-                                raise AdapterError('Drive元数据文件过大')
-                        return buf.decode('utf-8', errors='replace')
+                client = self._get_client('text')
+                async with client.stream(
+                    'GET',
+                    API + '/files/' + ident,
+                    params={'alt': 'media', 'supportsAllDrives': 'true'},
+                    headers={'Authorization': 'Bearer ' + token},
+                ) as r:
+                    if r.status_code in (401, 429, 500, 502, 503, 504) and attempt < 3:
+                        await asyncio.sleep(2 ** attempt)
+                        continue
+                    if r.status_code >= 400:
+                        raise AdapterError(f'Drive读取文件失败（HTTP {r.status_code}）')
+                    buf = bytearray()
+                    async for chunk in r.aiter_bytes(256 * 1024):
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            raise AdapterError('Drive元数据文件过大')
+                    return buf.decode('utf-8', errors='replace')
             except httpx.HTTPError:
                 if attempt == 3:
                     raise AdapterError('Drive读取文件网络异常') from None
