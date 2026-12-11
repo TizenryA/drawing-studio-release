@@ -64,6 +64,16 @@ test('splitThinkContent handles plain text, streaming open think, and closed thi
     answer: '正式回答',
     thinkingInProgress: false,
   });
+  assert.deepEqual(splitThinkContent('<think>第一步</think>中间回答<think>第二步</think>\n最终结论'), {
+    think: '第一步\n\n第二步',
+    answer: '中间回答\n最终结论',
+    thinkingInProgress: false,
+  });
+  assert.deepEqual(splitThinkContent('<think>第一段</think>正文<think>进行中'), {
+    think: '第一段\n\n进行中',
+    answer: '正文',
+    thinkingInProgress: true,
+  });
 });
 
 test('NInfer L4/G4 VRAM estimator and Essay Humanizer v2.0 modes work cleanly', () => {
@@ -94,6 +104,24 @@ test('NInfer L4/G4 VRAM estimator and Essay Humanizer v2.0 modes work cleanly', 
     ctxSize: 524288,
   });
   assert.equal(g4OnL4Danger.level, 'danger');
+
+  const l4OnG4Danger = getLlmVramWarning({
+    gpu: 'G4',
+    engine: 'ninfer',
+    ninferProfile: 'l4_sm89',
+    presetVramEstimateGb: 19.3,
+    ctxSize: 262144,
+  });
+  assert.equal(l4OnG4Danger.level, 'danger');
+
+  const l4OnA100Danger = getLlmVramWarning({
+    gpu: 'A100',
+    engine: 'ninfer',
+    ninferProfile: 'l4_sm89',
+    presetVramEstimateGb: 19.3,
+    ctxSize: 262144,
+  });
+  assert.equal(l4OnA100Danger.level, 'danger');
 
   const humanizerT4 = getLlmVramWarning({
     gpu: 'T4',

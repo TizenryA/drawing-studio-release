@@ -92,6 +92,10 @@ export function Cover({ src, name, className = '' }) {
   );
 }
 
+const modalStack = [];
+let savedScrollOverflow = null;
+
+
 export function Modal({ title, onClose, children, wide = false, className = '' }) {
   const ref = useRef(null);
   const onCloseRef = useRef(onClose);
@@ -99,16 +103,27 @@ export function Modal({ title, onClose, children, wide = false, className = '' }
   const backdropPressRef = useRef(false);
 
   useEffect(() => {
+    const entry = { onCloseRef };
+    modalStack.push(entry);
     const previous = document.activeElement;
-    const oldBody = document.body.style.overflow;
-    const oldHtml = document.documentElement.style.overflow;
-    document.body.style.overflow = 'hidden';
-    document.documentElement.style.overflow = 'hidden';
+    if (modalStack.length === 1) {
+      savedScrollOverflow = {
+        body: document.body.style.overflow,
+        html: document.documentElement.style.overflow,
+      };
+      document.body.style.overflow = 'hidden';
+      document.documentElement.style.overflow = 'hidden';
+    }
     if (ref.current && !ref.current.contains(document.activeElement)) {
       ref.current.focus({ preventScroll: true });
     }
     const key = e => {
-      if (e.key === 'Escape') onCloseRef.current?.();
+      if (modalStack[modalStack.length - 1] !== entry) return;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onCloseRef.current?.();
+        return;
+      }
       if (e.key === 'Tab') {
         const a = ref.current?.querySelectorAll('button:not([disabled]),a[href],input,select,textarea,[tabindex="0"]');
         if (!a?.length) return;
@@ -125,8 +140,13 @@ export function Modal({ title, onClose, children, wide = false, className = '' }
     };
     document.addEventListener('keydown', key);
     return () => {
-      document.body.style.overflow = oldBody;
-      document.documentElement.style.overflow = oldHtml;
+      const idx = modalStack.lastIndexOf(entry);
+      if (idx !== -1) modalStack.splice(idx, 1);
+      if (modalStack.length === 0 && savedScrollOverflow) {
+        document.body.style.overflow = savedScrollOverflow.body;
+        document.documentElement.style.overflow = savedScrollOverflow.html;
+        savedScrollOverflow = null;
+      }
       document.removeEventListener('keydown', key);
       if (previous && previous.isConnected && !['INPUT', 'TEXTAREA'].includes(previous.tagName)) {
         previous.focus?.({ preventScroll: true });

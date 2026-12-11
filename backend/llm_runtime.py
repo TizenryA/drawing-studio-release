@@ -46,6 +46,54 @@ _ACTIVE_LLM_STATES = {
 }
 
 MAX_PROXY_KERNELS = 4
+PROXY_KERNEL_VERIFIED_TTL = 30.0
+NINFER_PROFILE_REQUIRED_GPU = {
+    'l4_sm89': 'L4',
+    'g4_sm120a': 'G4',
+}
+
+
+def validate_ninfer_gpu_compatibility(cfg: dict, target_gpus: list[str], *, gpu_strategy: str = 'single') -> list[str]:
+    """Verify selected GPU(s) match NInfer compiled architecture (sm_89=L4, sm_120a=G4)."""
+    engine = str((cfg or {}).get('engine') or 'llama_cpp').strip().lower()
+    if engine != 'ninfer':
+        return list(target_gpus)
+    profile = str((cfg or {}).get('ninfer_profile') or 'l4_sm89').strip().lower()
+    required = NINFER_PROFILE_REQUIRED_GPU.get(profile)
+    if not required:
+        raise AdapterError(f'未知的 NInfer 架构配置：{profile}')
+    normalized = [str(g or '').strip().upper() for g in (target_gpus or []) if g]
+    matched = [g for g in normalized if g == required]
+    if not matched:
+        chosen = ', '.join(normalized) or str((cfg or {}).get('gpu') or '')
+        raise AdapterError(
+            f'NInfer ({profile}) 仅兼容 {required} 架构，当前目标 GPU（{chosen}）不匹配；'
+            f'请改用 {required} 或切换为 llama.cpp 预设'
+        )
+    if gpu_strategy == 'single' and normalized[0] != required:
+        raise AdapterError(
+            f'NInfer ({profile}) 仅兼容 {required} 架构，无法在 {normalized[0]} 上运行；'
+            f'请改用 {required} 或切换为 llama.cpp 预设'
+        )
+    return matched
+
+
+def _ws_is_open(ws) -> bool:
+    if ws is None:
+        return False
+    state = getattr(ws, 'state', None)
+    if state is not None:
+        name = getattr(state, 'name', None)
+        if name is not None:
+            return name == 'OPEN'
+        return state == 1
+    if getattr(ws, 'closed', None) is not None:
+        return not bool(ws.closed)
+    return getattr(ws, 'close_code', None) is None
+
+
+def _slot_kid(slot) -> str:
+    return slot['kid'] if isinstance(slot, dict) else str(slot)
 
 LLM_PRESETS = [
     {
@@ -55,7 +103,7 @@ LLM_PRESETS = [
         'ninfer_profile': 'l4_sm89',
         'label': 'Qwen4-35B-A3B 无审核 · L4 256K 性价比版（NInfer Heretic V2 IQ4_XS · ~147 tok/s）',
         'repo_id': 'SPK1337/Qwen4-35B-A3B-Uncensored-Unsloth-NInfer-v3',
-        'filename': 'Qwen4-Heretic-V2-IQ4_XS-Vision-MTP-DFlash2-Q8_0.ninfer',
+        'filename': 'Qwen4-35B-A3B-Heretic-V2-UD-IQ4_XS-MTP1207-Q5_K-DFlash2-Q8_0-Vision.ninfer',
         'aux_filename': 'Qwen4-Engram-IQ4_NL.ninfer',
         'mmproj_filename': None,
         'model_alias': 'qwen4-35b-a3b-uncensored',
@@ -70,7 +118,7 @@ LLM_PRESETS = [
         'default_parallel': 2,
         'default_enable_thinking': True,
         'default_enable_vision': True,
-        'expected_sha256': '896fb33b36e645077daec42be27298d85b2c604d759a4e0b87f974a31e2d6ac8',
+        'expected_sha256': '93d0d106209dfe75c1b66d57847b02f89b969dfadfc3c12b2d531ff5a60b9f76',
         'aux_sha256': 'a1cdbf066b838fa3c9a83f2687ecac22bb14d3c242590c29616a804a15ee8aaf',
         'uncensored': True,
         'notes': 'dsh 线上 L4 验证方案（2.73 CU/h）：预编译 NInfer sm_89 + 宿主锁页专家 + RAM Engram + DFlash2 + Vision Overlay，实测 ~147 tok/s，2×256K',
@@ -484,6 +532,11 @@ def normalize_llm_config(patch: dict | None = None, base: dict | None = None) ->
 
     merged['repo_id'] = validate_hf_repo_id(merged['repo_id'])
     merged['filename'] = validate_safe_relpath(merged['filename'])
+    if (
+        merged['repo_id'] == 'SPK1337/Qwen4-35B-A3B-Uncensored-Unsloth-NInfer-v3'
+        and merged['filename'] == 'Qwen4-Heretic-V2-IQ4_XS-Vision-MTP-DFlash2-Q8_0.ninfer'
+    ):
+        merged['filename'] = 'Qwen4-35B-A3B-Heretic-V2-UD-IQ4_XS-MTP1207-Q5_K-DFlash2-Q8_0-Vision.ninfer'
     for opt_rel in ('mmproj_filename', 'aux_filename'):
         if merged.get(opt_rel):
             merged[opt_rel] = validate_safe_relpath(merged[opt_rel])
@@ -643,8 +696,11 @@ class LlmRuntime:
         self.kernel_lock = asyncio.Lock()
         self._proxy_pool_lock = asyncio.Lock()
         self._proxy_sem = asyncio.Semaphore(MAX_PROXY_KERNELS)
-        self._proxy_idle: list[str] = []
+        self._proxy_idle: list[dict] = []
         self._proxy_all: set[str] = set()
+        self._proxy_http_client: httpx.AsyncClient | None = None
+        self._proxy_http_loop = None
+        self._prewarm_task: asyncio.Task | None = None
         self._active_requests = 0
         self._request_count = int(self.handle.get('request_count') or 0)
         self.last_activity = float(self.handle.get('last_activity') or self.handle.get('ready_at') or time.time())
@@ -759,8 +815,7 @@ class LlmRuntime:
         changed = self.handle.get('state') != 'disconnected' or self.handle.get('error') != reason
         if changed and self.cu_ledger is not None:
             self.cu_ledger.end_session(self.scope, reason='disconnected', ended_at=disconnected_at)
-        self._proxy_idle.clear()
-        self._proxy_all.clear()
+        self._schedule_close_proxy_pool()
         self._control_kernel_id = None
         self._kernel_verified_at = 0.0
         self._save(
@@ -902,9 +957,16 @@ class LlmRuntime:
             retry_interval=cfg['retry_interval'],
             min_retry_interval=self._min_retry_interval,
         )
+        compat_gpus = validate_ninfer_gpu_compatibility(
+            cfg,
+            [policy['gpu']] if policy['gpu_strategy'] == 'single' else policy['candidate_gpus'],
+            gpu_strategy=policy['gpu_strategy'],
+        )
+        if policy['gpu_strategy'] == 'fallback':
+            policy['candidate_gpus'] = compat_gpus
+            policy['gpu'] = compat_gpus[0]
         now = time.time()
-        self._proxy_idle.clear()
-        self._proxy_all.clear()
+        self._schedule_close_proxy_pool()
         self._control_kernel_id = None
         self._kernel_verified_at = 0.0
         self.handle = {
@@ -1025,14 +1087,18 @@ class LlmRuntime:
                 if primary_gpu == 'CPU':
                     candidates = ['CPU']
                 elif policy['gpu_strategy'] == 'single':
+                    validate_ninfer_gpu_compatibility(cfg, [primary_gpu], gpu_strategy='single')
                     if primary_gpu not in eligible_ids:
                         raise TunnelRequestError('所选 GPU 不在当前账号真实可用列表中', kind='http')
                     candidates = [primary_gpu]
                 else:
                     min_vram = policy['min_vram_gb']
                     use_hr = bool(cfg.get('high_ram'))
+                    compat_candidates = validate_ninfer_gpu_compatibility(
+                        cfg, policy['candidate_gpus'], gpu_strategy='fallback'
+                    )
                     candidates = [
-                        g for g in policy['candidate_gpus']
+                        g for g in compat_candidates
                         if g in eligible_ids and (min_vram <= 0 or effective_gpu_vram_gb(g, use_hr) >= min_vram)
                     ]
                     if not candidates:
@@ -1044,14 +1110,7 @@ class LlmRuntime:
                     a.get('endpoint') for a in baseline_rows if isinstance(a, dict) and a.get('endpoint')
                 }
                 self._save(baseline_endpoints=sorted(baseline_endpoints))
-                if self.cu_ledger is not None:
-                    self.cu_ledger.start_session(
-                        self.scope,
-                        account_id=aid,
-                        gpu=primary_gpu,
-                        model=cfg['model_alias'],
-                        start_balance=available.get('balance'),
-                    )
+                start_balance = available.get('balance')
 
                 assigned = None
                 target_gpu = candidates[0]
@@ -1178,6 +1237,7 @@ class LlmRuntime:
                         gpu=target_gpu,
                         model=cfg['model_alias'],
                         account_id=aid,
+                        start_balance=start_balance,
                     )
 
                 engine = str(cfg.get('engine') or 'llama_cpp').strip().lower()
@@ -1245,6 +1305,7 @@ class LlmRuntime:
                 except Exception:
                     pass
                 await self._event('ready', f'大模型 {cfg["model_alias"]} 已就绪（OpenAI API 可用）')
+                self._schedule_prewarm()
                 return self._public()
             except BaseException as exc:
                 state = 'allocation_unknown' if (post_inflight and not self.handle.get('endpoint')) else 'error'
@@ -1312,6 +1373,7 @@ class LlmRuntime:
                 **mem_patch,
             )
             await self._event('ready', f'{bin_label} 重启完成，{cfg["model_alias"]} 已就绪')
+            self._schedule_prewarm()
             return await self.status()
 
     async def reset(self):
@@ -1354,8 +1416,7 @@ class LlmRuntime:
             self._health_failures = 0
             self._control_kernel_id = None
             self._kernel_verified_at = 0.0
-            self._proxy_idle.clear()
-            self._proxy_all.clear()
+            await self._close_proxy_pool()
             await self._event('off', '已完成大模型状态复位与残留清理')
             return self._public()
 
@@ -1437,8 +1498,7 @@ class LlmRuntime:
             self._health_failures = 0
             self._control_kernel_id = None
             self._kernel_verified_at = 0.0
-            self._proxy_idle.clear()
-            self._proxy_all.clear()
+            await self._close_proxy_pool()
             await self._event('off', f'大模型 Colab 运行时已确认释放（{reason_text}）')
             try:
                 await asyncio.wait_for(self.quota(force=True), timeout=8)
@@ -1553,8 +1613,48 @@ class LlmRuntime:
     async def read_server_logs(self, lines: int = 120) -> str:
         if not self.handle.get('endpoint'):
             return ''
-        code = (ROOT / 'colab' / 'llm_bootstrap.py').read_text(encoding='utf-8')
-        res = await self.execute(code + f"\nprint(read_server_log({int(lines)}))", timeout=20, activity=False)
+        n = max(1, int(lines or 120))
+        prefer_ninfer = str(self.handle.get('engine') or (self._config or {}).get('engine') or '').strip().lower() == 'ninfer'
+        tail_code = (
+            "import json\n"
+            "from pathlib import Path\n"
+            "_root=Path('/content/DrawingStudioLLM')\n"
+            "_cands=[_root/'ninfer-serve.log', _root/'llama-server.log']\n"
+            "if not " + repr(prefer_ninfer) + ":\n"
+            " _cands=[_root/'llama-server.log', _root/'ninfer-serve.log']\n"
+            "_sf=_root/'process.json'\n"
+            "if _sf.is_file():\n"
+            " try:\n"
+            "  _eng=str(json.loads(_sf.read_text(encoding='utf-8')).get('engine') or '')\n"
+            "  if _eng=='ninfer': _cands=[_root/'ninfer-serve.log', _root/'llama-server.log']\n"
+            "  elif _eng: _cands=[_root/'llama-server.log', _root/'ninfer-serve.log']\n"
+            " except Exception: pass\n"
+            "_ex=[p for p in _cands if p.is_file()]\n"
+            "_p=_ex[0] if _ex else _cands[0]\n"
+            "print('\\n'.join(_p.read_text(encoding='utf-8',errors='replace').splitlines()[-" + str(n) + ":]) if _p.is_file() else '')\n"
+        )
+        # Prefer reusing an open idle keep-alive proxy slot when available to avoid cold WS handshakes.
+        if self.handle.get('state') == 'ready' and self.handle.get('proxy_url') and self.handle.get('proxy_token'):
+            url = self.handle['proxy_url']
+            token = self.handle['proxy_token']
+            slot = None
+            async with self._proxy_pool_lock:
+                for idx in range(len(self._proxy_idle) - 1, -1, -1):
+                    cand = self._proxy_idle[idx]
+                    if isinstance(cand, dict) and _ws_is_open(cand.get('ws')) and cand.get('url') == url and cand.get('token') == token:
+                        slot = self._proxy_idle.pop(idx)
+                        break
+            if slot is not None:
+                healthy = False
+                try:
+                    res = await self._run_proxy_cell_slot(slot, url, token, tail_code, timeout=45.0)
+                    healthy = res.get('executionError') is None
+                    return res.get('stdout', '')
+                except Exception:
+                    healthy = False
+                finally:
+                    await asyncio.shield(self._release_proxy_slot(slot, healthy=healthy, url=url, token=token))
+        res = await self.execute(tail_code, timeout=45, activity=False, interrupt_on_timeout=False)
         return res.get('stdout', '')
 
     async def execute(self, code: str, timeout=120, *, activity=True, interrupt_on_timeout=True, on_line=None):
@@ -1687,54 +1787,250 @@ class LlmRuntime:
                 self._kernel_verified_at = 0.0
                 raise AdapterError(f'Jupyter通道失败（{type(exc).__name__}）') from None
 
-    async def _acquire_proxy_kernel(self, url: str, token: str) -> str:
+    def _get_proxy_http_client(self) -> httpx.AsyncClient:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if (
+            self._proxy_http_client is None
+            or getattr(self._proxy_http_client, 'is_closed', False)
+            or (loop is not None and self._proxy_http_loop is not loop)
+        ):
+            self._proxy_http_client = httpx.AsyncClient(timeout=20.0)
+            self._proxy_http_loop = loop
+        return self._proxy_http_client
+
+    async def _close_slot_ws(self, slot):
+        if not isinstance(slot, dict):
+            return
+        ws_cm = slot.pop('ws_cm', None)
+        ws = slot.pop('ws', None)
+        try:
+            if ws_cm is not None and hasattr(ws_cm, '__aexit__'):
+                await asyncio.wait_for(ws_cm.__aexit__(None, None, None), timeout=3.0)
+            elif ws is not None and hasattr(ws, 'close'):
+                await asyncio.wait_for(ws.close(), timeout=3.0)
+        except Exception:
+            pass
+
+    def _schedule_close_proxy_pool(self):
+        prewarm = self._prewarm_task
+        self._prewarm_task = None
+        if prewarm and not prewarm.done():
+            prewarm.cancel()
+        idle = list(self._proxy_idle)
+        self._proxy_idle.clear()
+        self._proxy_all.clear()
+        client = self._proxy_http_client
+        self._proxy_http_client = None
+        self._proxy_http_loop = None
+        if idle or client is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                async def _cleanup():
+                    for s in idle:
+                        await self._close_slot_ws(s)
+                    if client is not None and not getattr(client, 'is_closed', False):
+                        try:
+                            await client.aclose()
+                        except Exception:
+                            pass
+                loop.create_task(_cleanup())
+            except RuntimeError:
+                pass
+
+    async def _close_proxy_pool(self):
+        prewarm = self._prewarm_task
+        self._prewarm_task = None
+        if prewarm and not prewarm.done():
+            prewarm.cancel()
+            await asyncio.gather(prewarm, return_exceptions=True)
+        async with self._proxy_pool_lock:
+            idle = list(self._proxy_idle)
+            self._proxy_idle.clear()
+            self._proxy_all.clear()
+        for s in idle:
+            await self._close_slot_ws(s)
+        client = self._proxy_http_client
+        self._proxy_http_client = None
+        self._proxy_http_loop = None
+        if client is not None and not getattr(client, 'is_closed', False):
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
+    def _schedule_prewarm(self, target_count: int | None = None):
+        if self.handle.get('state') != 'ready' or not self.handle.get('endpoint'):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+        cfg_parallel = int((self._config or {}).get('parallel') or 1)
+        goal = min(MAX_PROXY_KERNELS, max(1, int(target_count or cfg_parallel)))
+
+        async def _worker():
+            try:
+                for step in range(goal):
+                    if self.handle.get('state') != 'ready' or not self.handle.get('endpoint'):
+                        return
+                    async with self._proxy_pool_lock:
+                        cur_count = len(self._proxy_idle)
+                    if cur_count >= goal:
+                        return
+                    if step > 0:
+                        await asyncio.sleep(0.3)
+                    url = self.handle.get('proxy_url')
+                    token = self.handle.get('proxy_token')
+                    if not (url and token and self.handle.get('proxy_expires_at', 0) > time.time() + 120):
+                        url, token = await self._connection()
+                    slot = await self._acquire_proxy_slot(url, token)
+                    healthy = False
+                    try:
+                        await self._ensure_slot_ws(slot, url, token)
+                        healthy = True
+                    finally:
+                        await asyncio.shield(self._release_proxy_slot(slot, healthy=healthy, url=url, token=token, allow_prewarm=False))
+            except (Exception, asyncio.CancelledError):
+                return
+
+        self._prewarm_task = loop.create_task(_worker())
+
+    async def _acquire_proxy_slot(self, url: str, token: str) -> dict:
+        if '_acquire_proxy_kernel' in self.__dict__:
+            kid = await self._acquire_proxy_kernel(url, token)
+            return {'kid': kid, 'ws': None, 'ws_cm': None, 'session': uuid.uuid4().hex, 'url': url, 'token': token, 'verified_at': 0.0}
+
         params = {'colab-runtime-proxy-token': token, 'authuser': '0'}
         headers = {'X-Colab-Client-Agent': 'colab-cli', 'X-Colab-Runtime-Proxy-Token': token}
-        async with self._proxy_pool_lock:
-            while self._proxy_idle:
-                kid = self._proxy_idle.pop()
-                try:
-                    async with httpx.AsyncClient(timeout=15) as client:
-                        r = await client.get(url + '/api/kernels/' + quote(kid, safe=''), params=params, headers=headers)
-                    if r.status_code == 200:
-                        return kid
-                except httpx.HTTPError:
-                    pass
+        client = self._get_proxy_http_client()
+
+        while True:
+            async with self._proxy_pool_lock:
+                cand = self._proxy_idle.pop() if self._proxy_idle else None
+            if cand is None:
+                break
+            slot = (
+                cand
+                if isinstance(cand, dict)
+                else {'kid': str(cand), 'ws': None, 'ws_cm': None, 'session': uuid.uuid4().hex, 'url': url, 'token': token, 'verified_at': 0.0}
+            )
+            kid = slot['kid']
+            same_conn = slot.get('url') == url and slot.get('token') == token
+            if same_conn and (_ws_is_open(slot.get('ws')) or (time.monotonic() - float(slot.get('verified_at') or 0.0)) < PROXY_KERNEL_VERIFIED_TTL):
+                return slot
+            if not same_conn:
+                await self._close_slot_ws(slot)
+                slot['url'] = url
+                slot['token'] = token
+            try:
+                r = await client.get(url + '/api/kernels/' + quote(kid, safe=''), params=params, headers=headers, timeout=15.0)
+                if r.status_code == 200:
+                    slot['verified_at'] = time.monotonic()
+                    return slot
+            except httpx.HTTPError:
+                pass
+            await self._close_slot_ws(slot)
+            async with self._proxy_pool_lock:
                 self._proxy_all.discard(kid)
 
-            async with httpx.AsyncClient(timeout=20) as client:
-                r = await client.post(url + '/api/kernels', json={'name': 'python3'}, params=params, headers=headers)
-                if r.status_code not in (200, 201):
-                    raise AdapterError(f'创建代理内核失败（HTTP {r.status_code}）')
-                kid = r.json()['id']
-                self._proxy_all.add(kid)
-                return kid
+        r = await client.post(url + '/api/kernels', json={'name': 'python3'}, params=params, headers=headers, timeout=20.0)
+        if r.status_code not in (200, 201):
+            raise AdapterError(f'创建代理内核失败（HTTP {r.status_code}）')
+        kid = r.json()['id']
+        async with self._proxy_pool_lock:
+            self._proxy_all.add(kid)
+        return {'kid': kid, 'ws': None, 'ws_cm': None, 'session': uuid.uuid4().hex, 'url': url, 'token': token, 'verified_at': time.monotonic()}
 
-    async def _release_proxy_kernel(self, kid: str, *, healthy: bool, url: str, token: str):
+    async def _ensure_slot_ws(self, slot: dict, url: str, token: str):
+        ws = slot.get('ws')
+        if _ws_is_open(ws) and slot.get('url') == url and slot.get('token') == token:
+            return ws
+        await self._close_slot_ws(slot)
+        params = {'colab-runtime-proxy-token': token, 'authuser': '0'}
+        ws_headers = {'X-Colab-Client-Agent': 'colab-cli', 'X-Colab-Runtime-Proxy-Token': token}
+        if not slot.get('session'):
+            slot['session'] = uuid.uuid4().hex
+        ws_url = (
+            url.replace('https://', 'wss://', 1).replace('http://', 'ws://', 1)
+            + '/api/kernels/' + quote(slot['kid'], safe='')
+            + '/channels?' + urlencode({**params, 'session_id': slot['session']})
+        )
+        cm = connect(
+            ws_url,
+            additional_headers=ws_headers,
+            open_timeout=30,
+            ping_interval=15,
+            ping_timeout=8,
+            max_size=None,
+        )
+        ws = await cm.__aenter__()
+        slot['ws_cm'] = cm
+        slot['ws'] = ws
+        slot['url'] = url
+        slot['token'] = token
+        slot['verified_at'] = time.monotonic()
+        return ws
+
+    async def _release_proxy_slot(self, slot: dict, *, healthy: bool, url: str, token: str, allow_prewarm: bool = True):
+        kid = _slot_kid(slot)
+        if '_release_proxy_kernel' in self.__dict__:
+            if not healthy and isinstance(slot, dict):
+                await self._close_slot_ws(slot)
+            await self._release_proxy_kernel(kid, healthy=healthy, url=url, token=token)
+            if allow_prewarm and not healthy and self.handle.get('state') == 'ready' and not self._proxy_idle:
+                self._schedule_prewarm(1)
+            return
+
         if not healthy:
+            if isinstance(slot, dict):
+                await self._close_slot_ws(slot)
             params = {'colab-runtime-proxy-token': token, 'authuser': '0'}
             headers = {'X-Colab-Client-Agent': 'colab-cli', 'X-Colab-Runtime-Proxy-Token': token}
+            client = self._get_proxy_http_client()
             try:
-                async with httpx.AsyncClient(timeout=8) as client:
-                    await client.post(url + '/api/kernels/' + quote(kid, safe='') + '/interrupt', params=params, headers=headers)
+                await client.post(url + '/api/kernels/' + quote(kid, safe='') + '/interrupt', params=params, headers=headers, timeout=8.0)
             except Exception:
                 pass
             try:
-                async with httpx.AsyncClient(timeout=8) as client:
-                    await client.delete(url + '/api/kernels/' + quote(kid, safe=''), params=params, headers=headers)
+                await client.delete(url + '/api/kernels/' + quote(kid, safe=''), params=params, headers=headers, timeout=8.0)
             except Exception:
                 pass
             async with self._proxy_pool_lock:
                 self._proxy_all.discard(kid)
+                pool_empty = not self._proxy_idle
+            if allow_prewarm and pool_empty and self.handle.get('state') == 'ready':
+                self._schedule_prewarm(1)
             return
+
+        if isinstance(slot, dict) and slot.get('ws') is not None and not _ws_is_open(slot.get('ws')):
+            await self._close_slot_ws(slot)
+        slot['verified_at'] = time.monotonic()
+        returned = False
         async with self._proxy_pool_lock:
             if len(self._proxy_idle) < MAX_PROXY_KERNELS:
-                self._proxy_idle.append(kid)
+                self._proxy_idle.append(slot)
+                returned = True
+            else:
+                self._proxy_all.discard(kid)
+        if not returned and isinstance(slot, dict):
+            await self._close_slot_ws(slot)
 
-    async def _run_proxy_cell(self, kid: str, url: str, token: str, code: str, *, timeout: float) -> dict:
-        params = {'colab-runtime-proxy-token': token, 'authuser': '0'}
-        headers = {'X-Colab-Client-Agent': 'colab-cli', 'X-Colab-Runtime-Proxy-Token': token}
-        session, msgid = uuid.uuid4().hex, uuid.uuid4().hex
+    async def _acquire_proxy_kernel(self, url: str, token: str) -> str:
+        slot = await self._acquire_proxy_slot(url, token)
+        return slot['kid']
+
+    async def _release_proxy_kernel(self, kid: str, *, healthy: bool, url: str, token: str):
+        await self._release_proxy_slot({'kid': kid, 'ws': None, 'ws_cm': None}, healthy=healthy, url=url, token=token)
+
+    async def _run_proxy_cell_slot(self, slot: dict, url: str, token: str, code: str, *, timeout: float) -> dict:
+        session = slot.get('session') or uuid.uuid4().hex
+        slot['session'] = session
+        msgid = uuid.uuid4().hex
         message = {
             'header': {
                 'msg_id': msgid, 'session': session, 'username': 'drawing-studio-llm-proxy',
@@ -1743,33 +2039,41 @@ class LlmRuntime:
             'parent_header': {}, 'metadata': {}, 'channel': 'shell',
             'content': {'code': code, 'silent': False, 'store_history': False, 'user_expressions': {}, 'allow_stdin': False, 'stop_on_error': True},
         }
-        ws_url = url.replace('https://', 'wss://', 1).replace('http://', 'ws://', 1) + '/api/kernels/' + quote(kid, safe='') + '/channels?' + urlencode({**params, 'session_id': session})
         stdout, stderr, error, reply, idle = [], [], None, False, False
         async with asyncio.timeout(timeout):
-            async with connect(ws_url, additional_headers=headers, open_timeout=30, max_size=None) as ws:
-                await ws.send(_pack(message))
-                async for raw in ws:
-                    m = _unpack(raw)
-                    if (m.get('parent_header') or {}).get('msg_id') != msgid:
-                        continue
-                    kind, c = (m.get('header') or {}).get('msg_type'), m.get('content') or {}
-                    if kind == 'stream':
-                        (stderr if c.get('name') == 'stderr' else stdout).append(c.get('text', ''))
-                    elif kind in ('execute_result', 'display_data'):
-                        stdout.append(str(c.get('data', {}).get('text/plain', '')) + '\n')
-                    elif kind == 'error':
+            ws = await self._ensure_slot_ws(slot, url, token)
+            await ws.send(_pack(message))
+            async for raw in ws:
+                m = _unpack(raw)
+                if (m.get('parent_header') or {}).get('msg_id') != msgid:
+                    continue
+                kind, c = (m.get('header') or {}).get('msg_type'), m.get('content') or {}
+                if kind == 'stream':
+                    (stderr if c.get('name') == 'stderr' else stdout).append(c.get('text', ''))
+                elif kind in ('execute_result', 'display_data'):
+                    stdout.append(str(c.get('data', {}).get('text/plain', '')) + '\n')
+                elif kind == 'error':
+                    error = {'name': c.get('ename'), 'value': c.get('evalue')}
+                elif kind == 'execute_reply':
+                    reply = True
+                    if c.get('status') == 'error':
                         error = {'name': c.get('ename'), 'value': c.get('evalue')}
-                    elif kind == 'execute_reply':
-                        reply = True
-                        if c.get('status') == 'error':
-                            error = {'name': c.get('ename'), 'value': c.get('evalue')}
-                        elif c.get('status') not in {'ok'}:
-                            error = {'name': 'ExecutionAborted', 'value': c.get('status')}
-                    elif kind == 'status' and c.get('execution_state') == 'idle':
-                        idle = True
-                    if reply and idle:
-                        break
+                    elif c.get('status') not in {'ok'}:
+                        error = {'name': 'ExecutionAborted', 'value': c.get('status')}
+                elif kind == 'status' and c.get('execution_state') == 'idle':
+                    idle = True
+                if reply and idle:
+                    break
+        if not (reply and idle):
+            raise AdapterError('LLM 代理 WebSocket 连接提前关闭')
         return {'stdout': ''.join(stdout), 'stderr': ''.join(stderr), 'executionError': error}
+
+    async def _run_proxy_cell(self, kid: str, url: str, token: str, code: str, *, timeout: float) -> dict:
+        slot = {'kid': kid, 'ws': None, 'ws_cm': None, 'session': uuid.uuid4().hex, 'url': url, 'token': token, 'verified_at': 0.0}
+        try:
+            return await self._run_proxy_cell_slot(slot, url, token, code, timeout=timeout)
+        finally:
+            await self._close_slot_ws(slot)
 
     async def proxy_http(self, method: str, path: str, *, payload: dict | None = None, query: dict | None = None, headers: dict | None = None, timeout: float = 300.0) -> tuple[int, dict, bytes]:
         if self.handle.get('state') != 'ready':
@@ -1790,13 +2094,65 @@ class LlmRuntime:
             encoded = base64.b64encode(json.dumps(spec).encode('utf-8')).decode('ascii')
             code = f'PAYLOAD = {encoded!r}\n' + HTTP_PROXY_CODE
             async with self._proxy_sem:
-                kid = await self._acquire_proxy_kernel(url, token)
-                healthy = False
-                try:
-                    res = await self._run_proxy_cell(kid, url, token, code, timeout=timeout + 20.0)
-                    healthy = res.get('executionError') is None
-                finally:
-                    await self._release_proxy_kernel(kid, healthy=healthy, url=url, token=token)
+                res = None
+                for attempt in range(2):
+                    slot = await self._acquire_proxy_slot(url, token)
+                    healthy = False
+                    sent = False
+                    try:
+                        session = slot.get('session') or uuid.uuid4().hex
+                        slot['session'] = session
+                        msgid = uuid.uuid4().hex
+                        message = {
+                            'header': {
+                                'msg_id': msgid, 'session': session, 'username': 'drawing-studio-llm-proxy',
+                                'date': datetime.now(timezone.utc).isoformat(), 'msg_type': 'execute_request', 'version': '5.3',
+                            },
+                            'parent_header': {}, 'metadata': {}, 'channel': 'shell',
+                            'content': {'code': code, 'silent': False, 'store_history': False, 'user_expressions': {}, 'allow_stdin': False, 'stop_on_error': True},
+                        }
+                        stdout, stderr, error, reply, idle = [], [], None, False, False
+                        async with asyncio.timeout(timeout + 20.0):
+                            ws = await self._ensure_slot_ws(slot, url, token)
+                            await ws.send(_pack(message))
+                            sent = True
+                            async for raw in ws:
+                                m = _unpack(raw)
+                                if (m.get('parent_header') or {}).get('msg_id') != msgid:
+                                    continue
+                                kind, c = (m.get('header') or {}).get('msg_type'), m.get('content') or {}
+                                if kind == 'stream':
+                                    (stderr if c.get('name') == 'stderr' else stdout).append(c.get('text', ''))
+                                elif kind in ('execute_result', 'display_data'):
+                                    stdout.append(str(c.get('data', {}).get('text/plain', '')) + '\n')
+                                elif kind == 'error':
+                                    error = {'name': c.get('ename'), 'value': c.get('evalue')}
+                                elif kind == 'execute_reply':
+                                    reply = True
+                                    if c.get('status') == 'error':
+                                        error = {'name': c.get('ename'), 'value': c.get('evalue')}
+                                    elif c.get('status') not in {'ok'}:
+                                        error = {'name': 'ExecutionAborted', 'value': c.get('status')}
+                                elif kind == 'status' and c.get('execution_state') == 'idle':
+                                    idle = True
+                                if reply and idle:
+                                    break
+                        if not (reply and idle):
+                            raise AdapterError('LLM 代理 WebSocket 连接提前关闭')
+                        res = {'stdout': ''.join(stdout), 'stderr': ''.join(stderr), 'executionError': error}
+                        healthy = error is None
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        if sent or attempt == 1:
+                            raise
+                        await asyncio.shield(self._release_proxy_slot(slot, healthy=False, url=url, token=token, allow_prewarm=False))
+                        slot = None
+                        continue
+                    finally:
+                        if slot is not None:
+                            await asyncio.shield(self._release_proxy_slot(slot, healthy=healthy, url=url, token=token, allow_prewarm=sent))
             if res.get('executionError'):
                 err = res['executionError']
                 raise AdapterError(f"LLM 请求代理错误：{err.get('value') or err.get('name')}")
@@ -1810,7 +2166,7 @@ class LlmRuntime:
             self._active_requests = max(0, self._active_requests - 1)
 
     async def open_stream(self, method: str, path: str, *, payload: dict | None = None, headers: dict | None = None, timeout: float = 600.0):
-        """Start streaming an OpenAI request from llama-server; returns (status, content_type, byte_async_gen)."""
+        """Start streaming an OpenAI request via keep-alive proxy WS; returns (status, content_type, byte_async_gen)."""
         if self.handle.get('state') != 'ready':
             raise AdapterError('大模型服务未就绪，请先在「大模型」页启动 GPU')
 
@@ -1827,9 +2183,8 @@ class LlmRuntime:
 
         await self._proxy_sem.acquire()
         sem_released = False
-        kid = None
         try:
-            kid = await self._acquire_proxy_kernel(url, token)
+            slot = await self._acquire_proxy_slot(url, token)
         except Exception:
             sem_released = True
             self._proxy_sem.release()
@@ -1844,60 +2199,82 @@ class LlmRuntime:
         head_future = loop.create_future()
 
         async def _pump():
-            nonlocal sem_released
-            params = {'colab-runtime-proxy-token': token, 'authuser': '0'}
-            ws_headers = {'X-Colab-Client-Agent': 'colab-cli', 'X-Colab-Runtime-Proxy-Token': token}
-            session, msgid = uuid.uuid4().hex, uuid.uuid4().hex
-            message = {
-                'header': {
-                    'msg_id': msgid, 'session': session, 'username': 'drawing-studio-llm-stream',
-                    'date': datetime.now(timezone.utc).isoformat(), 'msg_type': 'execute_request', 'version': '5.3',
-                },
-                'parent_header': {}, 'metadata': {}, 'channel': 'shell',
-                'content': {'code': code, 'silent': False, 'store_history': False, 'user_expressions': {}, 'allow_stdin': False, 'stop_on_error': True},
-            }
-            ws_url = url.replace('https://', 'wss://', 1).replace('http://', 'ws://', 1) + '/api/kernels/' + quote(kid, safe='') + '/channels?' + urlencode({**params, 'session_id': session})
+            nonlocal sem_released, slot
             healthy = False
-            buf = ''
-            reply = False
-            idle = False
+            sent_any = False
             try:
-                async with asyncio.timeout(timeout + 30.0):
-                    async with connect(ws_url, additional_headers=ws_headers, open_timeout=30, max_size=None) as ws:
-                        await ws.send(_pack(message))
-                        async for raw in ws:
-                            m = _unpack(raw)
-                            if (m.get('parent_header') or {}).get('msg_id') != msgid:
-                                continue
-                            kind, c = (m.get('header') or {}).get('msg_type'), m.get('content') or {}
-                            if kind == 'stream' and c.get('name') != 'stderr':
-                                buf += c.get('text', '')
-                                while '\n' in buf:
-                                    ln, buf = buf.split('\n', 1)
-                                    ln = ln.rstrip('\r')
-                                    if ln.startswith('LLM_HEAD:'):
-                                        info = json.loads(ln[len('LLM_HEAD:'):])
-                                        if not head_future.done():
-                                            head_future.set_result((int(info.get('status') or 200), str(info.get('content_type') or 'text/event-stream; charset=utf-8')))
-                                    elif ln.startswith('LLM_DATA:'):
-                                        self.touch_activity()
-                                        await chunk_queue.put(base64.b64decode(ln[len('LLM_DATA:'):]))
-                                    elif ln == 'LLM_END':
+                for attempt in range(2):
+                    if slot is None:
+                        slot = await self._acquire_proxy_slot(url, token)
+                    session = slot.get('session') or uuid.uuid4().hex
+                    slot['session'] = session
+                    msgid = uuid.uuid4().hex
+                    message = {
+                        'header': {
+                            'msg_id': msgid, 'session': session, 'username': 'drawing-studio-llm-stream',
+                            'date': datetime.now(timezone.utc).isoformat(), 'msg_type': 'execute_request', 'version': '5.3',
+                        },
+                        'parent_header': {}, 'metadata': {}, 'channel': 'shell',
+                        'content': {'code': code, 'silent': False, 'store_history': False, 'user_expressions': {}, 'allow_stdin': False, 'stop_on_error': True},
+                    }
+                    buf = ''
+                    reply = False
+                    idle = False
+                    sent = False
+                    try:
+                        async with asyncio.timeout(timeout + 30.0):
+                            ws = await self._ensure_slot_ws(slot, url, token)
+                            await ws.send(_pack(message))
+                            sent = True
+                            sent_any = True
+                            async for raw in ws:
+                                m = _unpack(raw)
+                                if (m.get('parent_header') or {}).get('msg_id') != msgid:
+                                    continue
+                                kind, c = (m.get('header') or {}).get('msg_type'), m.get('content') or {}
+                                if kind == 'stream' and c.get('name') != 'stderr':
+                                    buf += c.get('text', '')
+                                    while '\n' in buf:
+                                        ln, buf = buf.split('\n', 1)
+                                        ln = ln.rstrip('\r')
+                                        if ln.startswith('LLM_HEAD:'):
+                                            info = json.loads(ln[len('LLM_HEAD:'):])
+                                            if not head_future.done():
+                                                head_future.set_result((int(info.get('status') or 200), str(info.get('content_type') or 'text/event-stream; charset=utf-8')))
+                                        elif ln.startswith('LLM_DATA:'):
+                                            self.touch_activity()
+                                            await chunk_queue.put(base64.b64decode(ln[len('LLM_DATA:'):]))
+                                        elif ln == 'LLM_END':
+                                            healthy = True
+                                elif kind == 'error':
+                                    err_msg = f"{c.get('ename', 'Error')}: {c.get('evalue', '')}".strip(': ')
+                                    if not head_future.done():
+                                        head_future.set_exception(AdapterError(err_msg or 'LLM 流式请求异常'))
+                                elif kind == 'execute_reply':
+                                    reply = True
+                                    if c.get('status') == 'error' and not head_future.done():
+                                        head_future.set_exception(AdapterError(c.get('evalue') or 'LLM 流式执行失败'))
+                                    elif c.get('status') == 'ok':
                                         healthy = True
-                            elif kind == 'error':
-                                err_msg = f"{c.get('ename', 'Error')}: {c.get('evalue', '')}".strip(': ')
-                                if not head_future.done():
-                                    head_future.set_exception(AdapterError(err_msg or 'LLM 流式请求异常'))
-                            elif kind == 'execute_reply':
-                                reply = True
-                                if c.get('status') == 'error' and not head_future.done():
-                                    head_future.set_exception(AdapterError(c.get('evalue') or 'LLM 流式执行失败'))
-                                elif c.get('status') == 'ok':
-                                    healthy = True
-                            elif kind == 'status' and c.get('execution_state') == 'idle':
-                                idle = True
-                            if reply and idle:
-                                break
+                                elif kind == 'status' and c.get('execution_state') == 'idle':
+                                    idle = True
+                                if reply and idle:
+                                    break
+                        if not (reply and idle):
+                            healthy = False
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        if sent or attempt == 1:
+                            raise
+                        bad_slot = slot
+                        slot = None
+                        try:
+                            await asyncio.shield(self._release_proxy_slot(bad_slot, healthy=False, url=url, token=token, allow_prewarm=False))
+                        except BaseException:
+                            pass
+                        continue
                 if not head_future.done():
                     head_future.set_exception(AdapterError('LLM 流式响应未返回头信息'))
             except BaseException as exc:
@@ -1906,36 +2283,43 @@ class LlmRuntime:
             finally:
                 self._active_requests = max(0, self._active_requests - 1)
                 self.touch_activity()
+                rel_slot = slot
+                slot = None
+                if rel_slot is not None:
+                    try:
+                        await asyncio.shield(self._release_proxy_slot(rel_slot, healthy=healthy, url=url, token=token, allow_prewarm=sent_any))
+                    except BaseException:
+                        pass
+                if not sem_released:
+                    sem_released = True
+                    self._proxy_sem.release()
                 try:
                     await chunk_queue.put(None)
                 except BaseException:
                     pass
-                try:
-                    await asyncio.shield(self._release_proxy_kernel(kid, healthy=healthy, url=url, token=token))
-                except BaseException:
-                    pass
-                finally:
-                    if not sem_released:
-                        sem_released = True
-                        self._proxy_sem.release()
 
         pump_task = asyncio.create_task(_pump())
         try:
             status_code, content_type = await head_future
         except BaseException:
-            pump_task.cancel()
+            if not pump_task.done():
+                pump_task.cancel()
             await asyncio.gather(pump_task, return_exceptions=True)
             raise
 
         async def _iter_bytes():
+            saw_eof = False
             try:
                 while True:
                     chunk = await chunk_queue.get()
                     if chunk is None:
+                        saw_eof = True
                         break
                     yield chunk
             finally:
-                if not pump_task.done():
+                if saw_eof:
+                    await asyncio.gather(pump_task, return_exceptions=True)
+                elif not pump_task.done():
                     pump_task.cancel()
                     await asyncio.gather(pump_task, return_exceptions=True)
 

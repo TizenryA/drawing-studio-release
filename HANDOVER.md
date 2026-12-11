@@ -1,12 +1,17 @@
-# Drawing Studio (`v1.1.0`) 源码与架构交接文档
+# Drawing Studio (`v1.1.1`) 源码与架构交接文档
 
-本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.1.0` 公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
+本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.1.1` 公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
 
 ---
 
 ## 1. 版本基线与演进历史
 
-- **源码基线版本**：`1.1.0`（`backend/main.py` 中的 `FastAPI(..., version='1.1.0')`、`GET /api/health` 返回 `{"ok": true, "version": "1.1.0"}`、`web/package.json` 版本号 `1.1.0`、`android/app/build.gradle` `versionCode 10100` / `versionName "1.1.0"`）。
+- **源码基线版本**：`1.1.1`（`backend/main.py` 中的 `FastAPI(..., version='1.1.1')`、`GET /api/health` 返回 `{"ok": true, "version": "1.1.1"}`、`web/package.json` 版本号 `1.1.1`、`android/app/build.gradle` `versionCode 10101` / `versionName "1.1.1"`）。
+- **`1.1.0` → `1.1.1` 核心变更（内存泄漏修复、PR #13 & Issues #10–#16）**：
+  - **流式上传有界内存重构 + Fake-IP / 代理 DNS 修复（Issue #16）**：[backend/model_downloader.py](./backend/model_downloader.py) 将默认分片调为 8 MiB（`DRAWING_DOWNLOAD_CHUNK_MB` `[1, 32]` MiB）、单次预分配 `bytearray`/`memoryview` 复用缓冲区 + `_iter_memoryview_slices` 流式 PUT + 持久化 `httpx.AsyncClient` / `requests.Session` + `_trim_process_memory()`，彻底消除多 GB 上传期间原生堆碎片暴涨；同时在设置代理或 `resolve_dns=False` 时跳过本地 DNS 校验，放行域名解析到 `198.18.0.0/15`（TUN Fake-IP）并保留字面私有 IP 拦截；
+  - **PR #13 & NInfer 架构校验 & LLM Keep-Alive WebSocket 池（Issues #11.1 / #14 / #15）**：同步 `SPK1337` 新文件名与 SHA-256（含自动迁移），新增 `validate_ninfer_gpu_compatibility()` 阻止架构错配；[backend/llm_runtime.py](./backend/llm_runtime.py) 将内核 HTTP 操作移出 `_proxy_pool_lock`、升级长连接 WS 池与就绪预热、加入发送前单次重试、修复 `open_stream()` EOF 取消竞态并复用空闲槽位读取日志；
+  - **后端并发与安全加固（Issues #10 / #11）**：延后 `CuLedger` 会话至分配 `endpoint` 后绑定并清理未落成 0 CU 记录、`_alive()` 自动回收 Linux `Z` 僵尸进程、`Drive.download()` 增加路径锁与 `HTTP 416` 重试、`/api/events` 有界队列（256）；补充 `/comfy/ws` 同源 Origin 校验（4403）、改密注销旧会话、登录按 IP 限流（429）、`ALLOWED_GOOGLE_TOKEN_URIS` / ISO 8601 `parse_expires_at()` 及 `WRITABLE_SETTINGS_FIELDS` 白名单；
+  - **前端样式/交互与 Windows 脚本修复（Issue #12）**：补全 `--accent`/`--ink`/`--radius` 与进度条样式、降低 `.global-task-float` `z-index`、完善 `LlmStudio` IME 防误发/多段 `<think>`/Abort/401/卸载中止、`HelpTip`/`Modal` 栈/`OAuthPanel` 弹窗源校验、跨平台 `build:demo`，以及 [ops/start-windows.ps1](./ops/start-windows.ps1) `NO_PROXY`、`requirements.txt` 哈希增量安装与前台初始密码输出；新增 [backend/test_v111_fixes.py](./backend/test_v111_fixes.py)。
 - **`1.0.49` → `1.1.0` 核心变更**：
   - **全场景模型一键直下 Google Drive**：新增 [backend/model_catalog.py](./backend/model_catalog.py)（公开模型目录、9 套资源包、`SEEDVR2_MODELS`、`rife49.pth`、Qwen4 NInfer 与 Essay Humanizer v2.0、工作流缺模解析与 URL 识别）与 [backend/model_downloader.py](./backend/model_downloader.py)（`DriveModelDownloader` 支持 `server` 16 MiB 零本地落盘流式上传 0 CU、`colab` 机房高速中转与 `auto` 路由，具备重定向 SSRF 防护、精确字节 SHA-256 校验、去重与 SQLite 注册）；[backend/drive.py](./backend/drive.py) 扩展 `'llm'` 分类与 `.ninfer` 扩展名并支持分段 Resumable 上传；[backend/main.py](./backend/main.py) 暴露 `/api/models/catalog`、`/api/models/workflow-missing/{workflow_id}` 与 `/api/models/downloads*`；前端在 [Models.jsx](./web/src/pages/Models.jsx)（3 标签下载弹窗）、[Draw.jsx](./web/src/pages/Draw.jsx)（缺模横幅一键补齐）及 [LlmStudio.jsx](./web/src/pages/LlmStudio.jsx) 联动支持，并补充 [ops/download_models.py](./ops/download_models.py) 独立 CLI；
   - **Qwen4 L4 256K / G4 512K 双引擎 LLM 部署与线上热修复合入**：升级 [colab/llm_bootstrap.py](./colab/llm_bootstrap.py) 与 [backend/llm_runtime.py](./backend/llm_runtime.py) 为 `llama_cpp` + `ninfer` 双引擎（支持 L4 `SPK1337/Qwen4-35B-A3B-Uncensored-Unsloth-NInfer-v3` 与 G4 `Gabt123/Qwen4-35B-A3B-Heretic-NVFP4-NInfer-V3` `AllowA4`、`ctx_size <= 524288`、`f16`/`q8_0`/`q4_0`/`int8`/`fp8`/`nvfp4` KV Cache、`high_ram`、Drive 缓存优先拉取与可选 `frpc` 隧道）；合并线上 `'error'` 状态自愈、`_proxy_sem` 信号量防泄漏、`DELETE /api/kernels/{kid}` 内核清理与 [colab/bootstrap.py](./colab/bootstrap.py) `comfy_ref` 空值保护；暴露 `GET /api/llm/deploy-script` 与纯标准库 CLI [ops/deploy_llm.py](./ops/deploy_llm.py)；
@@ -262,7 +267,7 @@ STUDIO_DIR=/opt/drawing-studio bash ops/backup.sh
    - 先运行 `ops/backup.sh` 完成在线备份。
    - 执行 `docker compose build && docker compose up -d`。
 3. **上线后验收**：
-   - 验证 `GET /api/health` 返回 `{"ok": true, "version": "1.1.0"}`。
+   - 验证 `GET /api/health` 返回 `{"ok": true, "version": "1.1.1"}`。
    - 验证登录态、`/api/runtime` 状态接管、`GET /api/gallery?page=1&limit=12` 列表及视频播放（206 Range）。
 4. **回滚方法**：
    - 若需回滚，先在无活跃任务时停止容器，切回旧镜像版本并恢复升级前备份的 `data/` 与 `compose.yaml`，再启动容器。

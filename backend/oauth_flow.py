@@ -11,10 +11,14 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
-from .runtime import AdapterError, DEFAULT_COLAB_ACCOUNT_ID, normalize_colab_account_id, private_json
+from .runtime import AdapterError, DEFAULT_COLAB_ACCOUNT_ID, normalize_colab_account_id, parse_expires_at, private_json
 
 GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
+ALLOWED_GOOGLE_TOKEN_URIS = frozenset({
+    GOOGLE_TOKEN_URL,
+    'https://accounts.google.com/o/oauth2/token',
+})
 GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v2/userinfo'
 GOOGLE_DRIVE_ABOUT_URL = 'https://www.googleapis.com/drive/v3/about'
 
@@ -294,7 +298,8 @@ class OAuthFlowManager:
         has_refresh = bool(str(rec.get('refresh_token') or '').strip())
         expires_at = rec.get('expires_at')
         now = self.time_fn()
-        token_valid = bool(rec.get('access_token') and expires_at and float(expires_at) > now + 90)
+        expires_ts = parse_expires_at(expires_at, default=0.0) or 0.0
+        token_valid = bool(rec.get('access_token') and expires_ts > now + 90)
         scopes = rec.get('scopes') or rec.get('scope')
         if isinstance(scopes, str):
             scopes = scopes.split()
@@ -556,11 +561,15 @@ class OAuthFlowManager:
         if not client_id or not refresh_token:
             raise ValueError('凭据 JSON 必须包含有效的 client_id 与 refresh_token')
 
+        raw_token_uri = str(parsed.get('token_uri') or GOOGLE_TOKEN_URL).strip()
+        if raw_token_uri not in ALLOWED_GOOGLE_TOKEN_URIS:
+            raise ValueError('凭据 token_uri 不被允许，仅支持 Google 官方授权端点')
+
         label = str(data.get('label') or parsed.get('label') or '').strip()
         record = {
             'client_id': client_id,
             'refresh_token': refresh_token,
-            'token_uri': str(parsed.get('token_uri') or GOOGLE_TOKEN_URL),
+            'token_uri': raw_token_uri,
             'scopes': _normalize_scopes(parsed.get('scopes') or parsed.get('scope'), purpose),
             'account_email': str(parsed.get('account_email') or '').strip(),
             'updated_at': self.time_fn(),
@@ -595,8 +604,11 @@ class OAuthFlowManager:
         else:
             if parsed.get('access_token'):
                 record['access_token'] = str(parsed['access_token']).strip()
-            if parsed.get('expires_at'):
-                record['expires_at'] = parsed['expires_at']
+            if parsed.get('expires_at') is not None and str(parsed.get('expires_at')).strip() != '':
+                parsed_exp = parse_expires_at(parsed.get('expires_at'), default=None)
+                if parsed_exp is None:
+                    raise ValueError('凭据 expires_at 格式无效，请使用 UNIX 时间戳或 ISO 8601 时间')
+                record['expires_at'] = parsed_exp
 
         oauth = self._oauth(purpose, account_id=aid)
         private_json(oauth.path, record)

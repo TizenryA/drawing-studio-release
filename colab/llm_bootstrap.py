@@ -204,9 +204,24 @@ def _runtime_env() -> dict[str, str]:
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
-        return True
     except (ProcessLookupError, PermissionError):
         return False
+    except OSError:
+        return False
+    try:
+        with open(f'/proc/{pid}/status', 'r', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                if line.startswith('State:'):
+                    if line.split(':', 1)[1].strip().startswith('Z'):
+                        try:
+                            os.waitpid(pid, os.WNOHANG)
+                        except OSError:
+                            pass
+                        return False
+                    break
+    except OSError:
+        pass
+    return True
 
 
 def _kill_pid(pid: int):

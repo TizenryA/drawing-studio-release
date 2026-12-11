@@ -243,6 +243,7 @@ function OAuthAccountCard({
 
   const clientFileRef = useRef(null);
   const credFileRef = useRef(null);
+  const popupRef = useRef(null);
 
   useEffect(() => {
     if (!redirectUri && info?.default_manual_redirect_uri) {
@@ -253,8 +254,10 @@ function OAuthAccountCard({
   useEffect(() => {
     const onMsg = async event => {
       if (typeof window !== 'undefined' && event.origin !== window.location.origin) return;
+      if (!popupRef.current || event.source !== popupRef.current) return;
       const msg = event.data;
       if (!msg || msg.type !== 'studio:oauth-complete' || msg.purpose !== purpose) return;
+      popupRef.current = null;
       if (msg.ok) {
         setError('');
         setFlow(null);
@@ -364,6 +367,7 @@ function OAuthAccountCard({
     try {
       popup = window.open('about:blank', `studio-oauth-${purpose}`, 'width=540,height=720');
     } catch {}
+    popupRef.current = popup;
     try {
       const res = await post(`/api/oauth/${enc(purpose)}/start`, {
         flow_mode: 'web_callback',
@@ -376,6 +380,7 @@ function OAuthAccountCard({
         popup.location.href = res.auth_url;
       }
     } catch (e) {
+      popupRef.current = null;
       if (popup && !popup.closed) popup.close();
       setError(e.message);
     } finally {

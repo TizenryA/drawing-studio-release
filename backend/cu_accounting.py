@@ -237,6 +237,7 @@ class CuLedger:
         gpu: str | None = None,
         model: str | None = None,
         account_id: str | None = None,
+        start_balance: float | None = None,
         now: float | None = None,
     ) -> dict | None:
         s = self._validate_scope(scope)
@@ -250,6 +251,7 @@ class CuLedger:
                 gpu=gpu or 'G4',
                 model=model,
                 endpoint=endpoint,
+                start_balance=start_balance,
                 started_at=ts,
             )
         was_unbound = not act.get('endpoint')
@@ -257,6 +259,8 @@ class CuLedger:
         if was_unbound:
             act['started_at'] = ts
             act['last_tick_ts'] = ts
+            if start_balance is not None and act.get('start_balance') is None:
+                act['start_balance'] = _finite(start_balance, None)
         if gpu:
             act['gpu'] = str(gpu).strip().upper()
             if act.get('measured_rate') is None:
@@ -298,9 +302,11 @@ class CuLedger:
         final_cu = round(max(allocated, estimated), 3)
         uptime = max(0.0, ts - started) if act.get('endpoint') else 0.0
 
-        st['total_cu_used'] = round(max(0.0, _finite(st.get('total_cu_used'), 0.0)) + final_cu, 3)
-        st['total_uptime_seconds'] = round(max(0.0, _finite(st.get('total_uptime_seconds'), 0.0)) + uptime, 1)
-        st['session_count'] = int(st.get('session_count') or 0) + 1
+        is_empty_unbound = not act.get('endpoint') and final_cu == 0.0 and uptime == 0.0
+        if not is_empty_unbound:
+            st['total_cu_used'] = round(max(0.0, _finite(st.get('total_cu_used'), 0.0)) + final_cu, 3)
+            st['total_uptime_seconds'] = round(max(0.0, _finite(st.get('total_uptime_seconds'), 0.0)) + uptime, 1)
+            st['session_count'] = int(st.get('session_count') or 0) + 1
 
         record = {
             'session_id': act.get('session_id'),
@@ -318,9 +324,10 @@ class CuLedger:
             'rate_hourly': round(rate, 3),
             'reason': reason,
         }
-        hist = list(st.get('history') or [])
-        hist.append(record)
-        st['history'] = hist[-MAX_HISTORY_ENTRIES:]
+        if not is_empty_unbound:
+            hist = list(st.get('history') or [])
+            hist.append(record)
+            st['history'] = hist[-MAX_HISTORY_ENTRIES:]
         st['active_session'] = None
         self._persist()
         return record
@@ -340,6 +347,8 @@ class CuLedger:
                     hint_map[sc] = item
             # Ensure active_session entries exist for hinted scopes
             for sc, item in hint_map.items():
+                if not item.get('endpoint'):
+                    continue
                 st = self._scope_state(sc)
                 act = st.get('active_session')
                 if not isinstance(act, dict) or act.get('account_id') != aid:
@@ -360,7 +369,7 @@ class CuLedger:
         sessions = []
         for sc in VALID_SCOPES:
             act = self._scope_state(sc).get('active_session')
-            if isinstance(act, dict) and act.get('account_id') == aid:
+            if isinstance(act, dict) and act.get('account_id') == aid and bool(act.get('endpoint')):
                 if active_runtimes is not None:
                     # Only include if not explicitly inactive in active_runtimes
                     matched = next((x for x in active_runtimes if isinstance(x, dict) and x.get('scope') == sc), None)

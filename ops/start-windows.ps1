@@ -48,6 +48,8 @@ if (-not $PyExe) {
 if ($Proxy -and $Proxy.Trim() -ne "") {
     $env:HTTP_PROXY = $Proxy.Trim()
     $env:HTTPS_PROXY = $Proxy.Trim()
+    $env:NO_PROXY = "127.0.0.1,localhost,::1"
+    $env:no_proxy = "127.0.0.1,localhost,::1"
     Write-Host "[Drawing Studio] 已启用代理: $($Proxy.Trim())" -ForegroundColor Yellow
 }
 
@@ -69,7 +71,11 @@ if (-not (Test-Path $VenvPython)) {
     }
 }
 
-# Check core dependency (uvicorn + fastapi + httpx)
+# Check core dependency (uvicorn + fastapi + httpx) and requirements.txt SHA-256
+$ReqFile = Join-Path $RepoRoot "requirements.txt"
+$ReqStampFile = Join-Path $VenvDir ".requirements.sha256"
+$ReqHash = if (Test-Path $ReqFile) { (Get-FileHash -Path $ReqFile -Algorithm SHA256).Hash } else { "" }
+$SavedReqHash = if (Test-Path $ReqStampFile) { (Get-Content -Path $ReqStampFile -Raw).Trim() } else { "" }
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
@@ -78,13 +84,13 @@ try {
 } finally {
     $ErrorActionPreference = $prevEap
 }
-if ($depExit -ne 0) {
+if ($depExit -ne 0 -or ($ReqHash -and $SavedReqHash -ne $ReqHash)) {
     Write-Host "[Drawing Studio] 正在安装 backend 依赖 (requirements.txt) ..." -ForegroundColor Cyan
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
         & $VenvPython -m pip install --upgrade pip
-        & $VenvPython -m pip install -r (Join-Path $RepoRoot "requirements.txt")
+        & $VenvPython -m pip install -r $ReqFile
         $pipExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
@@ -92,6 +98,9 @@ if ($depExit -ne 0) {
     if ($pipExit -ne 0) {
         Write-Host "[ERROR] 依赖安装失败，请检查网络/代理或错误信息。" -ForegroundColor Red
         exit 1
+    }
+    if ($ReqHash) {
+        Set-Content -Path $ReqStampFile -Value $ReqHash -NoNewline -Encoding UTF8
     }
 }
 
@@ -121,26 +130,25 @@ Write-Host ""
 if (-not $NoBrowser) {
     $HealthUrl = "${Url}/api/health"
     Start-Job -ScriptBlock {
-        param($CheckUrl, $OpenUrl, $PwPath)
+        param($CheckUrl, $OpenUrl)
+        $env:HTTP_PROXY = ""
+        $env:HTTPS_PROXY = ""
+        $env:NO_PROXY = "127.0.0.1,localhost,::1"
+        $env:no_proxy = "127.0.0.1,localhost,::1"
         for ($i = 0; $i -lt 45; $i++) {
             try {
                 $resp = Invoke-WebRequest -Uri $CheckUrl -UseBasicParsing -TimeoutSec 2
                 if ($resp.StatusCode -eq 200) {
                     Start-Process $OpenUrl | Out-Null
-                    if (Test-Path $PwPath) {
-                        $pw = (Get-Content -Path $PwPath -Raw).Trim()
-                        if ($pw) {
-                            Write-Host "[Drawing Studio] 初始管理员密码 (data\admin-password): $pw" -ForegroundColor Cyan
-                        }
-                    }
                     break
                 }
             } catch {}
             Start-Sleep -Seconds 1
         }
-    } -ArgumentList $HealthUrl, $Url, $PwFile | Out-Null
+    } -ArgumentList $HealthUrl, $Url | Out-Null
 }
 
+$env:DRAWING_PRINT_INITIAL_PASSWORD = "1"
 $ErrorActionPreference = "Continue"
 & $VenvPython -m uvicorn backend.main:app --host $BindHost --port $Port
 exit $LASTEXITCODE

@@ -181,12 +181,12 @@ export function getLlmVramWarning({
 
   if (engine === 'ninfer') {
     if (ninferProfile === 'g4_sm120a') {
-      if (gpuVramGb && gpuVramGb < 48) {
+      if (gpuKey && gpuKey !== 'G4') {
         return {
           level: 'danger',
           estimatedGb,
           gpuVramGb,
-          message: `G4 512K 满血版 (sm_120a / AllowA4) 需 G4 96GB / H100 等大显存卡；${gpuKey} (${gpuVramGb} GB) 请改选「Qwen4 L4 256K 性价比版」`,
+          message: `NInfer G4 满血版 (sm_120a / AllowA4) 仅适配 Blackwell G4 显卡，当前选择了 ${gpuKey}；请切换为 G4 或改选「L4 256K / llama.cpp」预设`,
         };
       }
       return {
@@ -196,12 +196,12 @@ export function getLlmVramWarning({
         message: `Blackwell G4 满血编排（权重 + PLE 全驻显存，剩余空间自动构建 ~60 GB NVFP4 KV 池，支持 12×512K）`,
       };
     }
-    if (gpuVramGb && gpuVramGb < 22) {
+    if (gpuKey && gpuKey !== 'L4') {
       return {
         level: 'danger',
         estimatedGb,
         gpuVramGb,
-        message: `NInfer L4 混推需 ≥24 GB 显存 + 52 GB 主机内存，${gpuKey} (${gpuVramGb} GB) 显存不足`,
+        message: `NInfer L4 预编译版 (sm_89) 仅适配 NVIDIA L4 显卡（不支持 ${gpuKey}），请切换为 L4 或改用 llama.cpp 预设`,
       };
     }
     return {
@@ -279,17 +279,36 @@ export function splitThinkContent(rawText) {
   const text = String(rawText || '');
   const openTag = '<think>';
   const closeTag = '</think>';
-  const start = text.indexOf(openTag);
-  if (start === -1) {
-    return { think: '', answer: text, thinkingInProgress: false };
+  const thinks = [];
+  const answers = [];
+  let pos = 0;
+  let thinkingInProgress = false;
+
+  while (pos < text.length) {
+    const start = text.indexOf(openTag, pos);
+    if (start === -1) {
+      answers.push(text.slice(pos));
+      break;
+    }
+    if (start > pos) {
+      answers.push(text.slice(pos, start));
+    }
+    const innerStart = start + openTag.length;
+    const end = text.indexOf(closeTag, innerStart);
+    if (end === -1) {
+      const pendingThink = text.slice(innerStart).trim();
+      if (pendingThink) thinks.push(pendingThink);
+      thinkingInProgress = true;
+      break;
+    }
+    const block = text.slice(innerStart, end).trim();
+    if (block) thinks.push(block);
+    pos = end + closeTag.length;
   }
-  const before = text.slice(0, start);
-  const rest = text.slice(start + openTag.length);
-  const end = rest.indexOf(closeTag);
-  if (end === -1) {
-    return { think: rest.trim(), answer: before.trimStart(), thinkingInProgress: true };
-  }
-  const think = rest.slice(0, end).trim();
-  const after = (before + rest.slice(end + closeTag.length)).trimStart();
-  return { think, answer: after, thinkingInProgress: false };
+
+  return {
+    think: thinks.join('\n\n'),
+    answer: answers.join('').trimStart(),
+    thinkingInProgress,
+  };
 }

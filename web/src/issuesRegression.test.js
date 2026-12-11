@@ -288,3 +288,44 @@ test('Issues #3/#7/#8 follow-ups: ready models pinned first, G4 high-RAM fixed &
   assert.match(modelsJsx, /sortModelsReadyFirst/);
   assert.match(modelsJsx, /\/api\/workflows\/sync-defaults/);
 });
+
+test('Issue #12: CSS theme tokens, progress bar, z-index, LLM Studio UX, component & Windows PS1 fixes', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'web/src/styles.css'), 'utf8');
+  assert.match(css, /--accent:/);
+  assert.match(css, /--ink:/);
+  assert.match(css, /--radius:/);
+  assert.match(css, /\.download-queue-panel\s+progress\s*\{/);
+  const floatMatch = css.match(/\.global-task-float\s*\{[^}]*z-index:\s*(\d+)/);
+  const modalMatch = css.match(/\.modal-backdrop\s*\{[^}]*z-index:\s*(\d+)/);
+  assert.ok(floatMatch && modalMatch);
+  assert.ok(Number(floatMatch[1]) < Number(modalMatch[1]));
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'web/package.json'), 'utf8'));
+  assert.doesNotMatch(pkg.scripts['build:demo'], /^VITE_DEMO_MODE=/);
+  assert.match(pkg.scripts['build:demo'], /vite build --mode demo/);
+
+  const viteCfg = fs.readFileSync(path.join(ROOT, 'web/vite.config.js'), 'utf8');
+  assert.match(viteCfg, /mode === 'demo'/);
+
+  const llmJsx = fs.readFileSync(path.join(ROOT, 'web/src/pages/LlmStudio.jsx'), 'utf8');
+  assert.match(llmJsx, /isComposing/);
+  assert.match(llmJsx, /keyCode === 229/);
+  assert.match(llmJsx, /studio:unauthorized/);
+  assert.match(llmJsx, /decoder\.decode\(\)/);
+  assert.match(llmJsx, /abortRef\.current\?\.abort\(\)/);
+
+  const helpTip = fs.readFileSync(path.join(ROOT, 'web/src/components/HelpTip.jsx'), 'utf8');
+  assert.doesNotMatch(helpTip, /setOpen\([^)]*setPinned/);
+
+  const uiJsx = fs.readFileSync(path.join(ROOT, 'web/src/ui.jsx'), 'utf8');
+  assert.match(uiJsx, /modalStack/);
+
+  const oauthPanel = fs.readFileSync(path.join(ROOT, 'web/src/components/OAuthPanel.jsx'), 'utf8');
+  assert.match(oauthPanel, /popupRef/);
+  assert.match(oauthPanel, /event\.source !== popupRef\.current/);
+
+  const ps1 = fs.readFileSync(path.join(ROOT, 'ops/start-windows.ps1'), 'utf8');
+  assert.match(ps1, /NO_PROXY/);
+  assert.match(ps1, /Get-FileHash/);
+  assert.match(ps1, /DRAWING_PRINT_INITIAL_PASSWORD/);
+});

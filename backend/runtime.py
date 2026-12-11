@@ -38,6 +38,31 @@ GPU_VRAM_GB = {
 HIGH_RAM_FIXED_GPUS = frozenset({'L4', 'G4', 'H100', 'V5E1', 'V6E1'})
 
 
+def parse_expires_at(value, *, default: float | None = 0.0) -> float | None:
+    """Parse numeric epoch seconds or ISO 8601 datetime strings (including Z) to UNIX timestamp."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else default
+    text = str(value).strip()
+    if not text:
+        return default
+    try:
+        num = float(text)
+        return num if math.isfinite(num) else default
+    except ValueError:
+        pass
+    iso = text[:-1] + '+00:00' if text.endswith(('Z', 'z')) else text
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return default
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
 def effective_gpu_vram_gb(gpu: str | None, high_ram: bool = False) -> int:
     """Return effective GPU VRAM in GB, accounting for A100 High-RAM (80 GB)."""
     key = str(gpu or '').strip().upper()
@@ -347,7 +372,8 @@ class OAuth:
         async with self.lock:
             target = self.path_for(account_id) if (self.purpose == 'colab' and account_id is not None) else self.path
             c = self.credential(account_id=account_id)
-            if not force and c.get('access_token') and float(c.get('expires_at') or 0) > time.time() + 90:
+            expires_at = parse_expires_at(c.get('expires_at'), default=0.0) or 0.0
+            if not force and c.get('access_token') and expires_at > time.time() + 90:
                 return c['access_token']
             if not c.get('refresh_token') or not c.get('client_id'):
                 raise AdapterError(f'{self.purpose}缺少可刷新授权，请重新授权')
@@ -733,13 +759,7 @@ class Runtime:
                     a.get('endpoint') for a in baseline_rows if isinstance(a, dict) and a.get('endpoint')
                 }
                 self._save(baseline_endpoints=sorted(baseline_endpoints))
-                if self.cu_ledger is not None:
-                    self.cu_ledger.start_session(
-                        self.scope,
-                        account_id=aid,
-                        gpu=primary_gpu,
-                        start_balance=available.get('balance'),
-                    )
+                start_balance = available.get('balance')
 
                 assigned = None
                 target_gpu = candidates[0]
@@ -864,6 +884,7 @@ class Runtime:
                         assigned['endpoint'],
                         gpu=target_gpu,
                         account_id=aid,
+                        start_balance=start_balance,
                     )
                 await self._event('bootstrapping', '运行时已分配，安装完整ComfyUI')
                 code = (ROOT / 'colab' / 'bootstrap.py').read_text(encoding='utf-8')

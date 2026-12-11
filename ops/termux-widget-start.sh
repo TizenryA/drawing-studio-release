@@ -12,7 +12,7 @@ resolve_project_dir() {
     printf '%s\n' "$script_parent"
     return 0
   fi
-  for cand in "$HOME/drawing-studio" "$HOME/drawing-studio-1.1.0" "$HOME/drawing-studio-1.0.49" "$HOME/drawing-studio-1.0.48" "$HOME/drawing-studio-1.0.47" "$HOME/drawing-studio-1.0.46" "$HOME/drawing-studio-1.0.45" "$HOME/storage/downloads/drawing-studio"; do
+  for cand in "$HOME/drawing-studio" "$HOME/drawing-studio-1.1.1" "$HOME/drawing-studio-1.1.0" "$HOME/drawing-studio-1.0.49" "$HOME/drawing-studio-1.0.48" "$HOME/drawing-studio-1.0.47" "$HOME/drawing-studio-1.0.46" "$HOME/drawing-studio-1.0.45" "$HOME/storage/downloads/drawing-studio"; do
     if [ -f "$cand/ops/start-termux.sh" ]; then
       printf '%s\n' "$cand"
       return 0

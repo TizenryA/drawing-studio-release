@@ -312,7 +312,7 @@ class TasksAndGalleryVideoTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
                 r = await client.get("/api/health")
                 self.assertEqual(r.status_code, 200)
-                self.assertEqual(r.json(), {"ok": True, "version": "1.1.0"})
+                self.assertEqual(r.json(), {"ok": True, "version": "1.1.1"})
 
 
 if __name__ == "__main__":

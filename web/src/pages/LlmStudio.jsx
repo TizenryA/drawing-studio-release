@@ -129,6 +129,10 @@ export default function LlmStudio({
   const abortRef = useRef(null);
   const chatBottomRef = useRef(null);
 
+  useEffect(() => () => {
+    abortRef.current?.abort();
+  }, []);
+
   useEffect(() => {
     if (!dirty && llmRuntime?.config) {
       setForm(prev => ({
@@ -488,6 +492,8 @@ export default function LlmStudio({
     abortRef.current = controller;
     const t0 = performance.now();
     let tokenChunks = 0;
+    let fullText = '';
+    let inReasoningField = false;
 
     try {
       const resp = await fetch('/api/llm/v1/chat/completions', {
@@ -506,6 +512,9 @@ export default function LlmStudio({
         }),
       });
       if (!resp.ok) {
+        if (resp.status === 401) {
+          window.dispatchEvent(new Event('studio:unauthorized'));
+        }
         let msg = `请求失败（HTTP ${resp.status}）`;
         try {
           const j = await resp.json();
@@ -518,8 +527,44 @@ export default function LlmStudio({
       if (!reader) throw new Error('浏览器不支持流式读取响应');
       const decoder = new TextDecoder('utf-8');
       let buf = '';
-      let fullText = '';
-      let inReasoningField = false;
+
+      const processLine = rawLine => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') return;
+        try {
+          const parsed = JSON.parse(payload);
+          const delta = parsed?.choices?.[0]?.delta;
+          const reasoning = delta?.reasoning_content || '';
+          const content = delta?.content || '';
+          let changed = false;
+          if (reasoning) {
+            if (!inReasoningField) {
+              fullText += '<think>';
+              inReasoningField = true;
+            }
+            fullText += reasoning;
+            changed = true;
+          }
+          if (content) {
+            if (inReasoningField) {
+              fullText += '</think>';
+              inReasoningField = false;
+            }
+            fullText += content;
+            changed = true;
+          }
+          if (changed) {
+            tokenChunks += 1;
+            setMessages(prev => {
+              const copy = [...prev];
+              copy[copy.length - 1] = { role: 'assistant', content: fullText, pending: true };
+              return copy;
+            });
+          }
+        } catch {}
+      };
 
       while (true) {
         const { value, done } = await reader.read();
@@ -528,45 +573,18 @@ export default function LlmStudio({
         const lines = buf.split('\n');
         buf = lines.pop() || '';
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (payload === '[DONE]') continue;
-          try {
-            const parsed = JSON.parse(payload);
-            const delta = parsed?.choices?.[0]?.delta;
-            const reasoning = delta?.reasoning_content || '';
-            const content = delta?.content || '';
-            let changed = false;
-            if (reasoning) {
-              if (!inReasoningField) {
-                fullText += '<think>';
-                inReasoningField = true;
-              }
-              fullText += reasoning;
-              changed = true;
-            }
-            if (content) {
-              if (inReasoningField) {
-                fullText += '</think>';
-                inReasoningField = false;
-              }
-              fullText += content;
-              changed = true;
-            }
-            if (changed) {
-              tokenChunks += 1;
-              setMessages(prev => {
-                const copy = [...prev];
-                copy[copy.length - 1] = { role: 'assistant', content: fullText, pending: true };
-                return copy;
-              });
-            }
-          } catch {}
+          processLine(rawLine);
+        }
+      }
+      buf += decoder.decode();
+      if (buf) {
+        for (const rawLine of buf.split('\n')) {
+          processLine(rawLine);
         }
       }
       if (inReasoningField) {
         fullText += '</think>';
+        inReasoningField = false;
       }
 
       const elapsedSec = Math.max(0.1, (performance.now() - t0) / 1000);
@@ -582,9 +600,19 @@ export default function LlmStudio({
       refresh(['llm_runtime']);
     } catch (err) {
       if (err.name === 'AbortError') {
+        if (inReasoningField) {
+          fullText += '</think>';
+          inReasoningField = false;
+        }
         setMessages(prev => {
           const copy = [...prev];
-          if (copy.length) copy[copy.length - 1] = { ...copy[copy.length - 1], pending: false };
+          if (copy.length) {
+            copy[copy.length - 1] = {
+              ...copy[copy.length - 1],
+              content: fullText || copy[copy.length - 1]?.content || '',
+              pending: false,
+            };
+          }
           return copy;
         });
       } else {
@@ -1372,6 +1400,7 @@ export default function LlmStudio({
                 disabled={(!ready && !IS_DEMO) || streaming}
                 onChange={e => setChatInput(e.target.value)}
                 onKeyDown={e => {
+                  if (e.nativeEvent?.isComposing || e.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     sendChat();

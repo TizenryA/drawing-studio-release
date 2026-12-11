@@ -20,6 +20,9 @@
   --warn-bg: #fef3c7;
   --danger: #b91c1c;
   --danger-bg: #fee2e2;
+  --accent: #2563eb;
+  --ink: var(--fg);
+  --radius: 10px;
   --nav-h: 62px;
   color: var(--fg);
   background: var(--bg);
@@ -43,6 +46,8 @@
   --warn-bg: #78350f66;
   --danger: #f87171;
   --danger-bg: #7f1d1d66;
+  --accent: #3b82f6;
+  --ink: var(--fg);
 }
 
 * { box-sizing: border-box; }
@@ -2134,7 +2139,7 @@ progress.progress-paused::-moz-progress-bar { background: var(--warn); }
 
 .global-task-float {
   position: fixed;
-  z-index: 45;
+  z-index: 30;
   right: 14px;
   left: 14px;
   bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 10px);
@@ -2224,6 +2229,26 @@ progress.progress-paused::-moz-progress-bar { background: var(--warn); }
   border-radius: 12px;
   border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
   background: color-mix(in srgb, var(--accent) 4%, var(--surface));
+}
+.download-queue-panel progress {
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  appearance: none;
+  background: var(--subtle);
+  accent-color: var(--accent);
+}
+.download-queue-panel progress::-webkit-progress-bar {
+  background: var(--subtle);
+  border-radius: 999px;
+}
+.download-queue-panel progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+}
+.download-queue-panel progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
 }
 .pack-grid {
   display: grid;

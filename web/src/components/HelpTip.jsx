@@ -107,11 +107,9 @@ export default function HelpTip({ doc, label }) {
           e.preventDefault();
           e.stopPropagation();
           clearLeave();
-          setOpen(prev => {
-            const next = !prev || !pinned;
-            setPinned(next);
-            return next;
-          });
+          const next = !open || !pinned;
+          setOpen(next);
+          setPinned(next);
         }}
         onMouseEnter={() => {
           if (typeof window !== 'undefined' && window.matchMedia?.('(hover: hover)').matches) {

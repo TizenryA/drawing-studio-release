@@ -1,13 +1,13 @@
 {
   "name": "drawing-studio-web",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.1.1",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
-    "build:demo": "VITE_DEMO_MODE=true VITE_BASE_PATH=/drawing-studio-release/ vite build --outDir dist-demo",
+    "build:demo": "vite build --mode demo --outDir dist-demo",
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {

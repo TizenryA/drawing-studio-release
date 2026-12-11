@@ -15,6 +15,7 @@ import weakref
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse, Response
@@ -38,6 +39,8 @@ if not initial:
     private.write_text(password, encoding='utf-8')
     private.chmod(0o600)
     db.save('settings', {'id': 'main', 'password_hash': password_hash(password), 'theme': 'system', 'mode': 'temporary', 'comfy_workers': 1, 'idle_minutes': 60, 'drive_root_name': 'DrawingStudio', 'prune_local_after_archive': True})
+    if os.environ.get('DRAWING_PRINT_INITIAL_PASSWORD') == '1':
+        print(f'[Drawing Studio] 初始管理员密码 (data/admin-password): {password}', flush=True)
 auth = Auth(db)
 listeners = set()
 runtime = llm_runtime = cu_ledger = drive = comfy = workflows = tasks = gallery = oauth_flows = model_downloader = None
@@ -151,7 +154,15 @@ def emit(event, payload=None):
                 db.save('settings', {'id': 'main', 'last_gpu_endpoint': ep})
     message = {'event': event, 'data': payload}
     for queue in tuple(listeners):
-        queue.put_nowait(message)
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait(message)
+        except asyncio.QueueFull:
+            pass
 
 
 def spawn(coroutine):
@@ -215,6 +226,7 @@ async def lifespan(app):
         lambda: llm_runtime,
         emit,
         DATA,
+        allow_private_urls=os.environ.get('DRAWING_DOWNLOAD_ALLOW_PRIVATE', '').strip().lower() in {'1', 'true', 'yes'},
     )
     tasks = Tasks(db, runtime, comfy, drive, workflows, emit, gallery=gallery, sync_model=sync_model)
     await tasks.start()
@@ -234,7 +246,7 @@ async def lifespan(app):
         task.cancel()
 
 
-app = FastAPI(title='Drawing Studio', version='1.1.0', lifespan=lifespan)
+app = FastAPI(title='Drawing Studio', version='1.1.1', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -272,7 +284,7 @@ async def runtime_error(request, exc):
 
 @app.get('/api/health')
 async def health():
-    return {'ok': True, 'version': '1.1.0'}
+    return {'ok': True, 'version': '1.1.1'}
 
 
 @app.get('/api/auth/status')
@@ -286,8 +298,11 @@ async def auth_status(request: Request):
 
 @app.post('/api/auth/login')
 async def login(request: Request):
+    client_ip = (request.client.host if request.client else None) or 'unknown'
+    auth.check_login_rate_limit(client_ip)
     body = await request.json()
-    token = auth.login(body.get('password', ''))
+    password = body.get('password', '') if isinstance(body, dict) else ''
+    token = auth.login(password, client_ip=client_ip)
     response = JSONResponse({'ok': True})
     response.set_cookie('drawing_session', token, httponly=True, samesite='strict', secure=request.url.scheme == 'https', max_age=86400 * 30)
     return response
@@ -362,13 +377,37 @@ def _is_runtime_active_for_account_switch():
     })
 
 
+WRITABLE_SETTINGS_FIELDS = frozenset({
+    'theme',
+    'drive_folder_url',
+    'drive_root_id',
+    'drive_root_name',
+    'drive_folders',
+    'prune_local_after_archive',
+    'mode',
+    'high_ram',
+    'comfy_workers',
+    'idle_minutes',
+    'comfy_url',
+    'comfy_ref',
+    'custom_nodes',
+    'active_colab_account',
+    'password',
+})
+
+
 @app.patch('/api/settings')
 async def update_settings(request: Request):
     from .runtime import normalize_colab_account_id
-    patch = await request.json()
-    if patch.get('password'):
-        patch['password_hash'] = password_hash(patch.pop('password'))
-    patch.pop('password', None)
+    raw_patch = await request.json()
+    if not isinstance(raw_patch, dict):
+        raise HTTPException(400, '设置内容必须是 JSON 对象')
+    patch = {k: v for k, v in raw_patch.items() if k in WRITABLE_SETTINGS_FIELDS}
+    password_changed = False
+    new_password = patch.pop('password', None)
+    if isinstance(new_password, str) and new_password:
+        patch['password_hash'] = password_hash(new_password)
+        password_changed = True
     if 'active_colab_account' in patch:
         try:
             target_account = normalize_colab_account_id(patch['active_colab_account'])
@@ -390,8 +429,9 @@ async def update_settings(request: Request):
         except (TypeError, ValueError) as exc:
             raise HTTPException(400, 'ComfyUI 并发数须为 1 或 2') from exc
         patch['comfy_workers'] = max(1, min(2, workers))
-    patch['id'] = 'main'
-    db.save('settings', patch)
+    if patch:
+        patch['id'] = 'main'
+        db.save('settings', patch)
     if 'comfy_workers' in patch and tasks is not None:
         async with tasks._cond:
             tasks._cond.notify_all()
@@ -400,7 +440,21 @@ async def update_settings(request: Request):
             drive.reset_folder_cache()
         else:
             drive._folders = None
-    return await get_settings()
+    used_session_cookie = bool(
+        password_changed
+        and request.cookies.get('drawing_session')
+        and not (request.headers.get('authorization') or '').lower().startswith('bearer ')
+        and auth.has_session_token(request.cookies.get('drawing_session'))
+    )
+    if password_changed:
+        auth.invalidate_sessions()
+    result = await get_settings()
+    if password_changed and used_session_cookie:
+        new_token = auth.issue_session()
+        response = JSONResponse(result)
+        response.set_cookie('drawing_session', new_token, httponly=True, samesite='strict', secure=request.url.scheme == 'https', max_age=86400 * 30)
+        return response
+    return result
 
 
 @app.get('/api/keys')
@@ -842,6 +896,7 @@ def _get_model_downloader():
             lambda: llm_runtime,
             emit,
             DATA,
+            allow_private_urls=os.environ.get('DRAWING_DOWNLOAD_ALLOW_PRIVATE', '').strip().lower() in {'1', 'true', 'yes'},
         )
     return model_downloader
 
@@ -1879,9 +1934,9 @@ async def delete_image(image_id: str):
 
 @app.get('/api/events')
 async def events(request: Request):
-    queue = asyncio.Queue()
-    listeners.add(queue)
+    queue = asyncio.Queue(maxsize=256)
     async def stream():
+        listeners.add(queue)
         try:
             yield ': connected\n\n'
             while not await request.is_disconnected():
@@ -2079,12 +2134,32 @@ async def comfy_proxy(path: str, request: Request):
     return res
 
 
+def _is_same_origin_websocket(websocket: WebSocket) -> bool:
+    origin = (websocket.headers.get('origin') or '').strip()
+    if not origin:
+        return False
+    parsed = urlsplit(origin)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        return False
+    origin_host = parsed.netloc.lower()
+    candidates = set()
+    for raw in (websocket.headers.get('x-forwarded-host'), websocket.headers.get('host'), websocket.url.netloc):
+        if raw:
+            val = raw.split(',')[0].strip().lower()
+            if val:
+                candidates.add(val)
+    return origin_host in candidates
+
+
 @app.websocket('/comfy/ws')
 async def comfy_websocket(websocket: WebSocket):
     try:
-        auth.check(websocket)
+        identity = auth.check(websocket)
     except HTTPException:
         await websocket.close(code=4401)
+        return
+    if identity == 'session' and not _is_same_origin_websocket(websocket):
+        await websocket.close(code=4403)
         return
     _touch_runtime_activity()
     await comfy.websocket_proxy(websocket)

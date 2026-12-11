@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import hashlib
+import gc
 import inspect
 import ipaddress
 import json
@@ -12,6 +14,7 @@ import mimetypes
 import os
 import re
 import socket
+import sys
 import time
 import uuid
 from pathlib import Path, PurePosixPath
@@ -33,9 +36,14 @@ from .runtime import AdapterError, private_json
 log = logging.getLogger(__name__)
 
 CHUNK_ALIGNMENT = 256 * 1024
-DEFAULT_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB (64 × 256 KiB)
+DEFAULT_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB (32 × 256 KiB)
+STREAM_READ_PIECE_BYTES = 256 * 1024  # 256 KiB fixed read/write slice
+PROGRESS_PERSIST_INTERVAL_SEC = 10.0
 HF_HOSTS = frozenset({'huggingface.co', 'www.huggingface.co', 'hf-mirror.com'})
 CIVITAI_HOSTS = frozenset({'civitai.com', 'www.civitai.com'})
+_DRIVE_UPLOAD_HOSTS = frozenset({'www.googleapis.com', 'content.googleapis.com'})
+_FAKE_IP_NET = ipaddress.ip_network('198.18.0.0/15')
+_LOCAL_HOST_SUFFIXES = ('.local', '.localhost', '.internal')
 KIND_ALIASES = {
     'checkpoint': 'checkpoints',
     'lora': 'loras',
@@ -44,10 +52,41 @@ KIND_ALIASES = {
 }
 MAX_STORED_JOBS = 200
 MAX_REDIRECTS = 10
-USER_AGENT = 'Mozilla/5.0 (DrawingStudio/1.1.0)'
+USER_AGENT = 'Mozilla/5.0 (DrawingStudio/1.1.1)'
+
+
+def _resolve_default_chunk_bytes() -> int:
+    raw = os.environ.get('DRAWING_DOWNLOAD_CHUNK_MB', '').strip()
+    if not raw:
+        return DEFAULT_UPLOAD_CHUNK_BYTES
+    try:
+        mb = max(1.0, min(32.0, float(raw)))
+    except ValueError:
+        return DEFAULT_UPLOAD_CHUNK_BYTES
+    aligned = int(round((mb * 1024 * 1024) / CHUNK_ALIGNMENT)) * CHUNK_ALIGNMENT
+    return max(CHUNK_ALIGNMENT, aligned)
+
+
+def _trim_process_memory():
+    """Encourage CPython and glibc to return released download arenas to the OS."""
+    gc.collect()
+    if sys.platform.startswith('linux'):
+        try:
+            ctypes.CDLL('libc.so.6').malloc_trim(0)
+        except Exception:
+            pass
+
+
+async def _iter_memoryview_slices(mv: memoryview, length: int, slice_size: int = STREAM_READ_PIECE_BYTES):
+    """Yield slices from a preallocated memoryview without copying the whole chunk."""
+    pos = 0
+    while pos < length:
+        end = min(pos + slice_size, length)
+        yield bytes(mv[pos:end])
+        pos = end
 
 COLAB_WORKER_SCRIPT = r'''
-import hashlib, json, mimetypes, os, re, signal, sys, time
+import ctypes, gc, hashlib, ipaddress, json, mimetypes, os, re, signal, socket, sys, time
 from pathlib import Path
 from urllib.parse import urlsplit
 import requests
@@ -65,7 +104,8 @@ expected_sha256 = (cfg.get('expected_sha256') or '').lower()
 also_cache_gpu = bool(cfg.get('also_cache_gpu'))
 gpu_path_str = cfg.get('gpu_path') or ''
 skip_existing = bool(cfg.get('skip_existing', True))
-chunk_size = int(cfg.get('chunk_size') or 16 * 1024 * 1024)
+chunk_size = max(16 * 1024 * 1024, int(cfg.get('chunk_size') or 16 * 1024 * 1024))
+slice_size = 256 * 1024
 
 stop_flag = False
 def _on_term(_sig, _frm):
@@ -87,9 +127,41 @@ def write_status(**patch):
     os.chmod(tmp, 0o600)
     tmp.replace(status_path)
 
+def _is_bad_ip(ip_str):
+    try:
+        addr = ipaddress.ip_address(ip_str.split('%', 1)[0])
+    except ValueError:
+        return True
+    return bool(addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_reserved or addr.is_unspecified)
+
+def _validate_colab_url(target_url):
+    sp = urlsplit(str(target_url or '').strip())
+    if sp.scheme.lower() != 'https':
+        raise RuntimeError('Colab 下载地址必须为 HTTPS 协议')
+    host = (sp.hostname or '').lower()
+    if not host or host == 'localhost' or host.endswith(('.local', '.localhost', '.internal')):
+        raise RuntimeError('拒绝访问本地或保留域名')
+    try:
+        ipaddress.ip_address(host)
+        if _is_bad_ip(host):
+            raise RuntimeError('拒绝访问内网或回环地址')
+        return
+    except ValueError:
+        pass
+    if any(os.environ.get(k) for k in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')):
+        return
+    port = sp.port or 443
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise RuntimeError(f'域名解析失败（{host}）：{exc}') from None
+    for info in infos:
+        if _is_bad_ip(info[4][0]):
+            raise RuntimeError('拒绝访问内网、云元数据或保留地址')
+
 def upstream_headers_for(target_url, offset=0):
     host = (urlsplit(target_url).hostname or '').lower()
-    hdrs = {'User-Agent': 'Mozilla/5.0 (DrawingStudio-Colab/1.1.0)'}
+    hdrs = {'User-Agent': 'Mozilla/5.0 (DrawingStudio-Colab/1.1.1)'}
     if hf_token and host in {'huggingface.co', 'www.huggingface.co', 'hf-mirror.com'}:
         hdrs['Authorization'] = 'Bearer ' + hf_token
     if civitai_token and host in {'civitai.com', 'www.civitai.com'}:
@@ -98,17 +170,26 @@ def upstream_headers_for(target_url, offset=0):
         hdrs['Range'] = f'bytes={offset}-'
     return hdrs
 
-def drive_req(method, req_url, **kwargs):
-    hdrs = {'Authorization': 'Bearer ' + drive_token, **(kwargs.pop('headers', None) or {})}
-    return requests.request(method, req_url, headers=hdrs, timeout=(30, 180), **kwargs)
+def _iter_mv(mv, length):
+    pos = 0
+    while pos < length:
+        end = min(pos + slice_size, length)
+        yield bytes(mv[pos:end])
+        pos = end
 
 def main():
     write_status(pid=os.getpid(), status='probing', downloaded_bytes=0, total_bytes=0, speed_bps=0)
-    # Probe total size & filename without following blind auth to CDN
+    drive_sess = requests.Session()
+    up_sess = requests.Session()
+    def drive_req(method, req_url, **kwargs):
+        hdrs = {'Authorization': 'Bearer ' + drive_token, **(kwargs.pop('headers', None) or {})}
+        return drive_sess.request(method, req_url, headers=hdrs, timeout=(30, 180), **kwargs)
+
     cur_url = url
     total_bytes = 0
     for _ in range(10):
-        hr = requests.head(cur_url, headers=upstream_headers_for(cur_url), allow_redirects=False, timeout=(20, 45))
+        _validate_colab_url(cur_url)
+        hr = up_sess.head(cur_url, headers=upstream_headers_for(cur_url), allow_redirects=False, timeout=(20, 45))
         if hr.status_code in (301, 302, 303, 307, 308) and hr.headers.get('location'):
             nxt = hr.headers['location']
             if nxt.startswith('/'):
@@ -131,6 +212,8 @@ def main():
                 esize = int(existing.get('size') or 0)
                 if (total_bytes > 0 and esize == total_bytes) or (total_bytes == 0 and esize > 0):
                     write_status(status='completed', skipped=True, downloaded_bytes=esize, total_bytes=esize, drive_row=existing)
+                    drive_sess.close()
+                    up_sess.close()
                     return
 
     mime = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
@@ -160,12 +243,15 @@ def main():
     started_at = time.monotonic()
     last_emit = started_at
     drive_row = None
+    stage = bytearray(chunk_size)
+    mv = memoryview(stage)
+    filled = 0
 
     try:
-        # Resolve final URL cleanly
         stream_url = url
         for _ in range(10):
-            resp = requests.get(stream_url, headers=upstream_headers_for(stream_url), stream=True, allow_redirects=False, timeout=(30, 120))
+            _validate_colab_url(stream_url)
+            resp = up_sess.get(stream_url, headers=upstream_headers_for(stream_url), stream=True, allow_redirects=False, timeout=(30, 120))
             if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get('location'):
                 resp.close()
                 nxt = resp.headers['location']
@@ -181,10 +267,8 @@ def main():
             total_bytes = int(resp.headers.get('content-length') or 0)
         write_status(status='downloading', total_bytes=total_bytes, downloaded_bytes=0)
 
-        buf = bytearray()
-        def put_chunk(data_bytes, is_final=False):
+        def put_chunk(length, is_final=False):
             nonlocal offset, drive_row
-            length = len(data_bytes)
             if total_bytes > 0:
                 cr = f'bytes {offset}-{offset + length - 1}/{total_bytes}'
             elif is_final:
@@ -192,49 +276,72 @@ def main():
             else:
                 cr = f'bytes {offset}-{offset + length - 1}/*'
             for attempt in range(4):
-                pr = drive_req('PUT', upload_url, data=data_bytes, headers={'Content-Type': mime, 'Content-Range': cr})
+                pr = drive_req(
+                    'PUT',
+                    upload_url,
+                    data=_iter_mv(mv, length) if length else b'',
+                    headers={'Content-Type': mime, 'Content-Range': cr, 'Content-Length': str(length)},
+                )
                 if pr.status_code in (200, 201):
                     drive_row = pr.json()
                     offset += length
-                    return
+                    return length
                 if pr.status_code == 308:
                     rng = re.fullmatch(r'bytes=0-(\d+)', pr.headers.get('range', ''))
+                    prev = offset
                     offset = int(rng.group(1)) + 1 if rng else offset + length
-                    return
+                    return max(0, offset - prev)
                 if pr.status_code in (429, 500, 502, 503, 504) and attempt < 3:
                     time.sleep(2 ** attempt)
                     continue
                 pr.raise_for_status()
+            return 0
 
         with resp:
-            for piece in resp.iter_content(chunk_size=1024 * 1024):
+            for piece in resp.iter_content(chunk_size=slice_size):
                 if stop_flag:
                     raise InterruptedError('下载已取消')
                 if not piece:
                     continue
-                sha.update(piece)
                 if gpu_fp:
                     gpu_fp.write(piece)
-                buf.extend(piece)
-                while len(buf) >= chunk_size:
-                    block = bytes(buf[:chunk_size])
-                    del buf[:chunk_size]
-                    is_exact_end = bool(total_bytes > 0 and offset + len(block) == total_bytes)
-                    put_chunk(block, is_final=is_exact_end)
-                    now_t = time.monotonic()
-                    if now_t - last_emit >= 1.5:
-                        elapsed = max(0.1, now_t - started_at)
-                        speed = int(offset / elapsed)
-                        write_status(status='downloading', downloaded_bytes=offset, total_bytes=total_bytes, speed_bps=speed)
-                        last_emit = now_t
+                p_view = memoryview(piece)
+                p_pos = 0
+                p_len = len(piece)
+                while p_pos < p_len:
+                    take = min(chunk_size - filled, p_len - p_pos)
+                    mv[filled:filled + take] = p_view[p_pos:p_pos + take]
+                    filled += take
+                    p_pos += take
+                    if filled == chunk_size:
+                        is_exact_end = bool(total_bytes > 0 and offset + filled == total_bytes)
+                        committed = put_chunk(filled, is_final=is_exact_end)
+                        if committed > 0:
+                            sha.update(mv[:committed])
+                        if 0 <= committed < filled:
+                            rem = filled - committed
+                            stage[:rem] = stage[committed:filled]
+                            filled = rem
+                        else:
+                            filled = 0
+                        now_t = time.monotonic()
+                        if now_t - last_emit >= 1.5:
+                            elapsed = max(0.1, now_t - started_at)
+                            speed = int(offset / elapsed)
+                            write_status(status='downloading', downloaded_bytes=offset, total_bytes=total_bytes, speed_bps=speed)
+                            last_emit = now_t
+                p_view.release()
 
         if stop_flag:
             raise InterruptedError('下载已取消')
 
-        if buf:
-            put_chunk(bytes(buf), is_final=True)
+        if filled > 0:
+            committed = put_chunk(filled, is_final=True)
+            if committed > 0:
+                sha.update(mv[:committed])
+            filled = 0
         elif drive_row is None:
-            fr = drive_req('PUT', upload_url, data=b'', headers={'Content-Range': f'bytes */{offset}'})
+            fr = drive_req('PUT', upload_url, data=b'', headers={'Content-Range': f'bytes */{offset}', 'Content-Length': '0'})
             fr.raise_for_status()
             drive_row = fr.json()
 
@@ -280,6 +387,17 @@ def main():
         if gpu_part and gpu_part.exists():
             gpu_part.unlink(missing_ok=True)
         write_status(status='error', error=str(exc))
+    finally:
+        mv.release()
+        del stage
+        drive_sess.close()
+        up_sess.close()
+        gc.collect()
+        if sys.platform.startswith('linux'):
+            try:
+                ctypes.CDLL('libc.so.6').malloc_trim(0)
+            except Exception:
+                pass
 
 if __name__ == '__main__':
     main()
@@ -304,10 +422,14 @@ def _validate_filename(filename: str | None) -> str:
     return raw
 
 
-def _is_forbidden_ip(ip_str: str) -> bool:
+def _is_forbidden_ip(ip_str: str, *, allow_fake_ip: bool = False) -> bool:
     try:
         addr = ipaddress.ip_address(ip_str.split('%', 1)[0])
     except ValueError:
+        return True
+    if allow_fake_ip and addr in _FAKE_IP_NET:
+        return False
+    if not allow_fake_ip and addr in _FAKE_IP_NET:
         return True
     return bool(
         addr.is_private
@@ -319,26 +441,40 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     )
 
 
-def validate_remote_url(url: str, *, allow_private: bool = False) -> str:
+def _has_outbound_proxy() -> bool:
+    return any(
+        str(os.environ.get(key) or '').strip()
+        for key in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')
+    )
+
+
+def validate_remote_url(url: str, *, allow_private: bool = False, resolve_dns: bool = True) -> str:
     raw = str(url or '').strip()
     parsed = urlsplit(raw)
     allowed_schemes = {'http', 'https'} if allow_private else {'https'}
     if parsed.scheme.lower() not in allowed_schemes:
         raise AdapterError('下载地址必须为 HTTPS 协议' if not allow_private else '下载地址协议无效')
-    host = parsed.hostname
+    host = (parsed.hostname or '').strip().lower()
     if not host:
         raise AdapterError('下载地址缺少主机名')
     if allow_private:
         return raw
+    if host == 'localhost' or host.endswith(_LOCAL_HOST_SUFFIXES):
+        raise AdapterError('拒绝访问本地或保留域名')
 
-    # Reject literal forbidden IP immediately
+    # Reject literal forbidden IPs immediately (including literal 198.18.x.x)
     try:
         ipaddress.ip_address(host)
-        if _is_forbidden_ip(host):
+        if _is_forbidden_ip(host, allow_fake_ip=False):
             raise AdapterError('拒绝访问内网或回环地址')
         return raw
     except ValueError:
         pass
+
+    # In Colab mode (remote download) or outbound proxy mode (HTTP/HTTPS_PROXY),
+    # avoid falsely blocking domains due to local Fake-IP/TUN or proxy DNS views.
+    if not resolve_dns or _has_outbound_proxy():
+        return raw
 
     port = parsed.port or (443 if parsed.scheme.lower() == 'https' else 80)
     try:
@@ -349,7 +485,7 @@ def validate_remote_url(url: str, *, allow_private: bool = False) -> str:
         raise AdapterError(f'域名解析为空：{host}')
     for info in infos:
         ip_str = info[4][0]
-        if _is_forbidden_ip(ip_str):
+        if _is_forbidden_ip(ip_str, allow_fake_ip=True):
             raise AdapterError('拒绝访问内网、云元数据或保留地址')
     return raw
 
@@ -405,7 +541,7 @@ class DriveModelDownloader:
         data_dir: Path | str | None = None,
         *,
         allow_private_urls: bool = False,
-        chunk_size: int = DEFAULT_UPLOAD_CHUNK_BYTES,
+        chunk_size: int | None = None,
     ):
         self.db = db
         self.drive = drive
@@ -415,9 +551,10 @@ class DriveModelDownloader:
         self.data_dir = Path(data_dir or '.')
         self.jobs_path = self.data_dir / 'model_downloads.json'
         self.allow_private_urls = allow_private_urls
-        if chunk_size <= 0 or chunk_size % CHUNK_ALIGNMENT != 0:
+        resolved_chunk = _resolve_default_chunk_bytes() if chunk_size is None else int(chunk_size)
+        if resolved_chunk <= 0 or resolved_chunk % CHUNK_ALIGNMENT != 0:
             raise ValueError('chunk_size must be a positive multiple of 256 KiB')
-        self.chunk_size = int(chunk_size)
+        self.chunk_size = resolved_chunk
 
         self._server_sem = asyncio.Semaphore(2)
         self._colab_sem = asyncio.Semaphore(1)
@@ -425,6 +562,7 @@ class DriveModelDownloader:
         self._cancels: dict[str, asyncio.Event] = {}
         self._secrets: dict[str, dict[str, str]] = {}
         self._jobs: dict[str, dict] = {}
+        self._last_persist_at: dict[str, float] = {}
         self._load_jobs()
 
     def _load_jobs(self):
@@ -469,11 +607,13 @@ class DriveModelDownloader:
         if inspect.isawaitable(res):
             asyncio.create_task(res)
 
-    def _update_job(self, job_id: str, **patch) -> dict:
+    def _update_job(self, job_id: str, *, persist: bool | None = None, **patch) -> dict:
         row = self._jobs.get(job_id)
         if not row:
             return {}
-        updated = {**row, **patch, 'updated_at': time.time()}
+        now = time.time()
+        prev_status = row.get('status')
+        updated = {**row, **patch, 'updated_at': now}
         total = int(updated.get('total_bytes') or 0)
         done = int(updated.get('downloaded_bytes') or 0)
         if total > 0:
@@ -481,7 +621,18 @@ class DriveModelDownloader:
         elif updated.get('status') == 'completed':
             updated['progress'] = 100.0
         self._jobs[job_id] = updated
-        self._persist()
+        should_persist = (
+            persist
+            if persist is not None
+            else (
+                updated.get('status') != prev_status
+                or updated.get('status') in {'completed', 'error', 'cancelled'}
+                or (now - self._last_persist_at.get(job_id, 0.0)) >= PROGRESS_PERSIST_INTERVAL_SEC
+            )
+        )
+        if should_persist:
+            self._persist()
+            self._last_persist_at[job_id] = now
         self._emit_job(updated)
         return dict(updated)
 
@@ -556,7 +707,11 @@ class DriveModelDownloader:
             raise AdapterError('Google Drive OAuth 尚未配置或授权，请先在右上角「设置」连接 Drive')
 
         mode, _, target_scope = self._resolve_mode(spec.get('mode'), spec['kind'])
-        validate_remote_url(spec['url'], allow_private=self.allow_private_urls)
+        validate_remote_url(
+            spec['url'],
+            allow_private=self.allow_private_urls,
+            resolve_dns=(mode != 'colab'),
+        )
         filename = _validate_filename(spec['filename']) if spec.get('filename') else ''
         if not filename and spec.get('source_type') != 'civitai':
             raise AdapterError('无法从链接推断模型文件名，请显式填写 filename（需含扩展名）')
@@ -814,6 +969,8 @@ class DriveModelDownloader:
         finally:
             self._secrets.pop(job_id, None)
             self._tasks.pop(job_id, None)
+            self._cancels.pop(job_id, None)
+            self._last_persist_at.pop(job_id, None)
 
     async def _resolve_final_upstream(self, client: httpx.AsyncClient, url: str, *, method: str, secrets: dict[str, str], offset: int = 0):
         cur = url
@@ -841,25 +998,105 @@ class DriveModelDownloader:
             return cur, resp
         raise AdapterError('上游下载重定向次数过多')
 
-    async def _drive_put_chunk(self, upload_url: str, data: bytes, *, content_range: str, mime: str):
+    async def _drive_put_chunk(
+        self,
+        upload_url: str,
+        data_view: memoryview | bytes,
+        length: int,
+        *,
+        content_range: str,
+        mime: str,
+        drive_client: httpx.AsyncClient | None = None,
+    ):
         if hasattr(self.drive, 'upload_chunk'):
-            return await self.drive.upload_chunk(upload_url, data, content_range=content_range, mime=mime)
-        for attempt in range(4):
-            try:
-                return await self.drive._request(
-                    'PUT',
-                    upload_url,
-                    content=data,
-                    headers={'Content-Type': mime, 'Content-Range': content_range},
-                )
-            except AdapterError:
-                if attempt == 3:
-                    raise
-                await asyncio.sleep(2 ** attempt)
+            raw = bytes(data_view[:length]) if length else b''
+            return await self.drive.upload_chunk(upload_url, raw, content_range=content_range, mime=mime)
 
-    async def _query_drive_offset(self, upload_url: str, total_size: int | None) -> tuple[int, dict | None]:
+        if not hasattr(self.drive, 'oauth'):
+            raw = bytes(data_view[:length]) if length else b''
+            for attempt in range(4):
+                try:
+                    return await self.drive._request(
+                        'PUT',
+                        upload_url,
+                        content=raw,
+                        headers={'Content-Type': mime, 'Content-Range': content_range},
+                    )
+                except AdapterError:
+                    if attempt == 3:
+                        raise
+                    await asyncio.sleep(2 ** attempt)
+
+        host = (urlsplit(upload_url).hostname or '').lower()
+        if host not in _DRIVE_UPLOAD_HOSTS:
+            raise AdapterError('拒绝非Google Drive传输地址')
+
+        token = await self.drive.oauth.token()
+        own_client = drive_client is None
+        client = drive_client or httpx.AsyncClient(timeout=httpx.Timeout(30, write=180, read=180), follow_redirects=False)
+        try:
+            for attempt in range(4):
+                body = _iter_memoryview_slices(data_view, length) if length else b''
+                try:
+                    r = await client.put(
+                        upload_url,
+                        content=body,
+                        headers={
+                            'Authorization': 'Bearer ' + token,
+                            'Content-Type': mime,
+                            'Content-Range': content_range,
+                            'Content-Length': str(length),
+                        },
+                    )
+                except httpx.HTTPError:
+                    if attempt == 3:
+                        raise AdapterError('Drive 流式上传网络中断') from None
+                    await asyncio.sleep(2 ** attempt)
+                    continue
+                if r.status_code == 401 and attempt < 3:
+                    token = await self.drive.oauth.token(force=True)
+                    continue
+                if r.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                    await asyncio.sleep(2 ** attempt)
+                    continue
+                if r.status_code >= 400:
+                    raise AdapterError(f'Drive请求失败（HTTP {r.status_code}），检查授权范围和文件归属')
+                return r
+            raise AdapterError('Drive重试耗尽')
+        finally:
+            if own_client:
+                await client.aclose()
+
+    async def _query_drive_offset(
+        self,
+        upload_url: str,
+        total_size: int | None,
+        *,
+        drive_client: httpx.AsyncClient | None = None,
+    ) -> tuple[int, dict | None]:
         cr = f'bytes */{total_size}' if total_size else 'bytes */*'
-        r = await self.drive._request('PUT', upload_url, content=b'', headers={'Content-Range': cr})
+        if hasattr(self.drive, 'oauth') and drive_client is not None:
+            host = (urlsplit(upload_url).hostname or '').lower()
+            if host not in _DRIVE_UPLOAD_HOSTS:
+                raise AdapterError('拒绝非Google Drive传输地址')
+            token = await self.drive.oauth.token()
+            try:
+                r = await drive_client.put(
+                    upload_url,
+                    content=b'',
+                    headers={'Authorization': 'Bearer ' + token, 'Content-Range': cr, 'Content-Length': '0'},
+                )
+            except httpx.HTTPError:
+                raise AdapterError('Drive 断点偏移查询网络异常') from None
+            if r.status_code == 401:
+                token = await self.drive.oauth.token(force=True)
+                r = await drive_client.put(
+                    upload_url,
+                    content=b'',
+                    headers={'Authorization': 'Bearer ' + token, 'Content-Range': cr, 'Content-Length': '0'},
+                )
+        else:
+            r = await self.drive._request('PUT', upload_url, content=b'', headers={'Content-Range': cr})
         if r.status_code in (200, 201):
             return int(total_size or 0), r.json()
         if r.status_code == 308:
@@ -960,130 +1197,179 @@ class DriveModelDownloader:
             last_emit_at = started_at
             drive_row = None
 
-            for attempt in range(5):
-                if cancel_ev.is_set():
-                    self._update_job(job_id, status='cancelled', error='下载已取消', speed_bps=0)
-                    return
+            stage = bytearray(self.chunk_size)
+            mv = memoryview(stage)
+            filled = 0
 
-                resp = None
-                try:
-                    async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=180), follow_redirects=False) as client:
-                        _, resp = await self._resolve_final_upstream(
-                            client, job['url'], method='GET', secrets=secrets, offset=uploaded_offset
-                        )
-                        if resp.status_code not in (200, 206):
-                            code = resp.status_code
-                            await resp.aclose()
-                            if code in (429, 500, 502, 503, 504) and attempt < 4:
-                                await asyncio.sleep(2 ** attempt)
-                                continue
-                            raise AdapterError(f'上游模型下载失败（HTTP {code}）')
+            drive_client = (
+                httpx.AsyncClient(timeout=httpx.Timeout(30, write=180, read=180), follow_redirects=False)
+                if (hasattr(self.drive, 'oauth') and not hasattr(self.drive, 'upload_chunk'))
+                else None
+            )
 
-                        if resp.status_code == 200 and uploaded_offset > 0:
-                            # Server ignored Range; restart clean Drive session at 0
-                            uploaded_offset = 0
-                            sha = hashlib.sha256()
-                            upload_url = await self.drive.create_resumable_session(
-                                folder_id, filename, total_size=total_bytes if total_bytes > 0 else None, mime=mime
+            try:
+                for attempt in range(5):
+                    if cancel_ev.is_set():
+                        self._update_job(job_id, status='cancelled', error='下载已取消', speed_bps=0)
+                        return
+
+                    resp = None
+                    try:
+                        async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=180), follow_redirects=False) as client:
+                            _, resp = await self._resolve_final_upstream(
+                                client, job['url'], method='GET', secrets=secrets, offset=uploaded_offset
                             )
-
-                        if not total_bytes:
-                            if resp.status_code == 206:
-                                m_cr = re.search(r'/(\d+)$', resp.headers.get('content-range', ''))
-                                if m_cr:
-                                    total_bytes = int(m_cr.group(1))
-                            elif resp.headers.get('content-length') and resp.headers['content-length'].isdigit():
-                                total_bytes = int(resp.headers['content-length'])
-
-                        buf = bytearray()
-                        async for piece in resp.aiter_bytes(512 * 1024):
-                            if cancel_ev.is_set():
+                            if resp.status_code not in (200, 206):
+                                code = resp.status_code
                                 await resp.aclose()
+                                if code in (429, 500, 502, 503, 504) and attempt < 4:
+                                    await asyncio.sleep(2 ** attempt)
+                                    continue
+                                raise AdapterError(f'上游模型下载失败（HTTP {code}）')
+
+                            if resp.status_code == 200 and uploaded_offset > 0:
+                                # Server ignored Range; restart clean Drive session at 0
+                                uploaded_offset = 0
+                                filled = 0
+                                sha = hashlib.sha256()
+                                upload_url = await self.drive.create_resumable_session(
+                                    folder_id, filename, total_size=total_bytes if total_bytes > 0 else None, mime=mime
+                                )
+
+                            if not total_bytes:
+                                if resp.status_code == 206:
+                                    m_cr = re.search(r'/(\d+)$', resp.headers.get('content-range', ''))
+                                    if m_cr:
+                                        total_bytes = int(m_cr.group(1))
+                                elif resp.headers.get('content-length') and resp.headers['content-length'].isdigit():
+                                    total_bytes = int(resp.headers['content-length'])
+
+                            async for piece in resp.aiter_bytes(STREAM_READ_PIECE_BYTES):
+                                if cancel_ev.is_set():
+                                    await resp.aclose()
+                                    self._update_job(job_id, status='cancelled', error='下载已取消', speed_bps=0)
+                                    return
+                                if not piece:
+                                    continue
+                                p_view = memoryview(piece)
+                                p_pos = 0
+                                p_len = len(piece)
+                                while p_pos < p_len:
+                                    take = min(self.chunk_size - filled, p_len - p_pos)
+                                    mv[filled:filled + take] = p_view[p_pos:p_pos + take]
+                                    filled += take
+                                    p_pos += take
+                                    if filled == self.chunk_size:
+                                        is_exact_end = bool(total_bytes > 0 and uploaded_offset + filled == total_bytes)
+                                        cr_total = str(total_bytes) if (total_bytes > 0 or is_exact_end) else '*'
+                                        cr = f'bytes {uploaded_offset}-{uploaded_offset + filled - 1}/{cr_total}'
+                                        prev_offset = uploaded_offset
+                                        pr = await self._drive_put_chunk(
+                                            upload_url,
+                                            mv,
+                                            filled,
+                                            content_range=cr,
+                                            mime=mime,
+                                            drive_client=drive_client,
+                                        )
+                                        if pr.status_code in (200, 201):
+                                            drive_row = pr.json()
+                                            uploaded_offset += filled
+                                        elif pr.status_code == 308:
+                                            rng = re.fullmatch(r'bytes=0-(\d+)', pr.headers.get('range', ''))
+                                            uploaded_offset = int(rng.group(1)) + 1 if rng else uploaded_offset + filled
+                                        else:
+                                            raise AdapterError(f'Drive 流式上传异常（HTTP {pr.status_code}）')
+
+                                        committed = uploaded_offset - prev_offset
+                                        if committed > 0:
+                                            sha.update(mv[:committed])
+                                        if 0 <= committed < filled:
+                                            rem = filled - committed
+                                            stage[:rem] = stage[committed:filled]
+                                            filled = rem
+                                        else:
+                                            filled = 0
+
+                                        now_t = time.monotonic()
+                                        if now_t - last_emit_at >= 0.8 or is_exact_end:
+                                            elapsed = max(0.05, now_t - started_at)
+                                            speed = int(uploaded_offset / elapsed)
+                                            eta = int((total_bytes - uploaded_offset) / speed) if (total_bytes > uploaded_offset and speed > 0) else None
+                                            self._update_job(
+                                                job_id,
+                                                status='downloading',
+                                                downloaded_bytes=uploaded_offset,
+                                                total_bytes=total_bytes,
+                                                speed_bps=speed,
+                                                eta_seconds=eta,
+                                            )
+                                            last_emit_at = now_t
+                                p_view.release()
+
+                            await resp.aclose()
+                            if cancel_ev.is_set():
                                 self._update_job(job_id, status='cancelled', error='下载已取消', speed_bps=0)
                                 return
-                            if not piece:
-                                continue
-                            buf.extend(piece)
-                            while len(buf) >= self.chunk_size:
-                                block = bytes(buf[:self.chunk_size])
-                                del buf[:self.chunk_size]
-                                is_exact_end = bool(total_bytes > 0 and uploaded_offset + len(block) == total_bytes)
-                                cr_total = str(total_bytes) if (total_bytes > 0 or is_exact_end) else '*'
-                                cr = f'bytes {uploaded_offset}-{uploaded_offset + len(block) - 1}/{cr_total}'
+
+                            if filled > 0:
+                                final_size = total_bytes if total_bytes > 0 else (uploaded_offset + filled)
+                                cr = f'bytes {uploaded_offset}-{uploaded_offset + filled - 1}/{final_size}'
+                                self._update_job(job_id, status='uploading', downloaded_bytes=uploaded_offset, total_bytes=final_size)
                                 prev_offset = uploaded_offset
-                                pr = await self._drive_put_chunk(upload_url, block, content_range=cr, mime=mime)
-                                if pr.status_code in (200, 201):
-                                    drive_row = pr.json()
-                                    uploaded_offset += len(block)
-                                elif pr.status_code == 308:
-                                    rng = re.fullmatch(r'bytes=0-(\d+)', pr.headers.get('range', ''))
-                                    uploaded_offset = int(rng.group(1)) + 1 if rng else uploaded_offset + len(block)
-                                else:
-                                    raise AdapterError(f'Drive 流式上传异常（HTTP {pr.status_code}）')
-
-                                committed = uploaded_offset - prev_offset
-                                if committed > 0:
-                                    sha.update(block[:committed])
-                                if committed < len(block):
-                                    # Partial ack by Drive: push unacknowledged tail back to front of buf
-                                    buf[:0] = block[max(0, committed):]
-
-                                now_t = time.monotonic()
-                                if now_t - last_emit_at >= 0.8 or is_exact_end:
-                                    elapsed = max(0.05, now_t - started_at)
-                                    speed = int(uploaded_offset / elapsed)
-                                    eta = int((total_bytes - uploaded_offset) / speed) if (total_bytes > uploaded_offset and speed > 0) else None
-                                    self._update_job(
-                                        job_id,
-                                        status='downloading',
-                                        downloaded_bytes=uploaded_offset,
-                                        total_bytes=total_bytes,
-                                        speed_bps=speed,
-                                        eta_seconds=eta,
-                                    )
-                                    last_emit_at = now_t
-
-                        await resp.aclose()
-                        if cancel_ev.is_set():
-                            self._update_job(job_id, status='cancelled', error='下载已取消', speed_bps=0)
-                            return
-
-                        if buf:
-                            block = bytes(buf)
-                            final_size = total_bytes if total_bytes > 0 else (uploaded_offset + len(block))
-                            cr = f'bytes {uploaded_offset}-{uploaded_offset + len(block) - 1}/{final_size}'
-                            self._update_job(job_id, status='uploading', downloaded_bytes=uploaded_offset, total_bytes=final_size)
-                            pr = await self._drive_put_chunk(upload_url, block, content_range=cr, mime=mime)
-                            if pr.status_code not in (200, 201):
-                                raise AdapterError(f'Drive 最终分片确认失败（HTTP {pr.status_code}）')
-                            drive_row = pr.json()
-                            sha.update(block)
-                            uploaded_offset += len(block)
-                        elif drive_row is None:
-                            final_total = total_bytes if total_bytes > 0 else uploaded_offset
-                            pr = await self._drive_put_chunk(
-                                upload_url, b'', content_range=f'bytes */{final_total}', mime=mime
+                                pr = await self._drive_put_chunk(
+                                    upload_url,
+                                    mv,
+                                    filled,
+                                    content_range=cr,
+                                    mime=mime,
+                                    drive_client=drive_client,
+                                )
+                                if pr.status_code not in (200, 201):
+                                    raise AdapterError(f'Drive 最终分片确认失败（HTTP {pr.status_code}）')
+                                drive_row = pr.json()
+                                sha.update(mv[:filled])
+                                uploaded_offset = prev_offset + filled
+                                filled = 0
+                            elif drive_row is None:
+                                final_total = total_bytes if total_bytes > 0 else uploaded_offset
+                                pr = await self._drive_put_chunk(
+                                    upload_url,
+                                    mv,
+                                    0,
+                                    content_range=f'bytes */{final_total}',
+                                    mime=mime,
+                                    drive_client=drive_client,
+                                )
+                                if pr.status_code not in (200, 201):
+                                    raise AdapterError(f'Drive 上传未完成确认（HTTP {pr.status_code}）')
+                                drive_row = pr.json()
+                        break
+                    except (httpx.HTTPError, AdapterError) as exc:
+                        if resp is not None:
+                            await resp.aclose()
+                        if attempt >= 4 or cancel_ev.is_set():
+                            raise
+                        filled = 0
+                        try:
+                            confirmed, finished_row = await self._query_drive_offset(
+                                upload_url, total_bytes or None, drive_client=drive_client
                             )
-                            if pr.status_code not in (200, 201):
-                                raise AdapterError(f'Drive 上传未完成确认（HTTP {pr.status_code}）')
-                            drive_row = pr.json()
-                    break
-                except (httpx.HTTPError, AdapterError) as exc:
-                    if resp is not None:
-                        await resp.aclose()
-                    if attempt >= 4 or cancel_ev.is_set():
-                        raise
-                    try:
-                        confirmed, finished_row = await self._query_drive_offset(upload_url, total_bytes or None)
-                        if finished_row is not None:
-                            drive_row = finished_row
-                            uploaded_offset = int(finished_row.get('size') or uploaded_offset)
-                            break
-                        if confirmed != uploaded_offset:
-                            uploaded_offset = confirmed
-                    except AdapterError:
-                        pass
-                    await asyncio.sleep(2 ** attempt)
+                            if finished_row is not None:
+                                drive_row = finished_row
+                                uploaded_offset = int(finished_row.get('size') or uploaded_offset)
+                                break
+                            if confirmed != uploaded_offset:
+                                uploaded_offset = confirmed
+                        except AdapterError:
+                            pass
+                        await asyncio.sleep(2 ** attempt)
+            finally:
+                mv.release()
+                del stage
+                if drive_client is not None:
+                    await drive_client.aclose()
+                _trim_process_memory()
 
             actual_sha = sha.hexdigest()
             expected_sha = job.get('expected_sha256') or ''
@@ -1146,7 +1432,7 @@ class DriveModelDownloader:
                 'also_cache_gpu': bool(job.get('also_cache_gpu') and scope == 'draw'),
                 'gpu_path': gpu_path,
                 'skip_existing': bool(job.get('skip_existing', True)),
-                'chunk_size': self.chunk_size,
+                'chunk_size': max(self.chunk_size, 16 * 1024 * 1024),
             }
             cfg_b64 = base64.b64encode(json.dumps(worker_cfg).encode('utf-8')).decode('ascii')
             script_b64 = base64.b64encode(COLAB_WORKER_SCRIPT.encode('utf-8')).decode('ascii')
