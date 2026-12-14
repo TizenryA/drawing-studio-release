@@ -732,30 +732,35 @@ async def start_runtime(request: Request):
         'retry_interval': body.get('retry_interval'),
         'high_ram': high_ram,
     }
-    try:
-        accepted = runtime.reserve_start(gpu, mode, account_id=account_id, **policy_kwargs)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    except RuntimeError as exc:
-        raise HTTPException(409, str(exc)) from None
-    settings_patch = {}
-    if account_id is not None and account_id != (settings().get('active_colab_account') or 'default'):
-        settings_patch['active_colab_account'] = account_id
-        runtime._quota = None
-        runtime._quota_checked = 0.0
-    primary_upper = str(gpu or '').strip().upper()
-    can_persist_high_ram = policy_kwargs['gpu_strategy'] == 'fallback' or primary_upper not in HIGH_RAM_FIXED_GPUS
-    if high_ram is not None and can_persist_high_ram and bool(settings().get('high_ram')) != high_ram:
-        settings_patch['high_ram'] = high_ram
-    if settings_patch:
-        db.save('settings', {'id': 'main', **settings_patch})
-    _reset_gpu_model_states(reason='runtime_starting', new_endpoint='')
-    spawn(runtime.start(gpu, mode, reserved=True, account_id=account_id, **policy_kwargs))
-    return accepted
+    if _handoff_lock.locked():
+        raise HTTPException(409, '正在执行同卡移交，请等待完成后再操作')
+    async with _handoff_lock:
+        try:
+            accepted = runtime.reserve_start(gpu, mode, account_id=account_id, **policy_kwargs)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        settings_patch = {}
+        if account_id is not None and account_id != (settings().get('active_colab_account') or 'default'):
+            settings_patch['active_colab_account'] = account_id
+            runtime._quota = None
+            runtime._quota_checked = 0.0
+        primary_upper = str(gpu or '').strip().upper()
+        can_persist_high_ram = policy_kwargs['gpu_strategy'] == 'fallback' or primary_upper not in HIGH_RAM_FIXED_GPUS
+        if high_ram is not None and can_persist_high_ram and bool(settings().get('high_ram')) != high_ram:
+            settings_patch['high_ram'] = high_ram
+        if settings_patch:
+            db.save('settings', {'id': 'main', **settings_patch})
+        _reset_gpu_model_states(reason='runtime_starting', new_endpoint='')
+        spawn(runtime.start(gpu, mode, reserved=True, account_id=account_id, **policy_kwargs))
+        return accepted
 
 
 @app.post('/api/runtime/stop')
 async def stop_runtime():
+    if _handoff_lock.locked():
+        raise HTTPException(409, '正在执行同卡移交，请等待完成后再操作')
     res = await runtime.stop(reason='手动关机', trigger='manual')
     _reset_gpu_model_states(reason='manual_stop', new_endpoint='')
     _invalidate_task_caches()
@@ -764,6 +769,8 @@ async def stop_runtime():
 
 @app.post('/api/runtime/reset')
 async def reset_runtime():
+    if _handoff_lock.locked():
+        raise HTTPException(409, '正在执行同卡移交，请等待完成后再操作')
     res = await runtime.reset()
     _reset_gpu_model_states(reason='runtime_reset', new_endpoint='')
     _invalidate_task_caches()
@@ -772,6 +779,8 @@ async def reset_runtime():
 
 @app.post('/api/runtime/recover')
 async def recover_runtime():
+    if _handoff_lock.locked():
+        raise HTTPException(409, '正在执行同卡移交，请等待完成后再操作')
     res = await runtime.reset()
     _reset_gpu_model_states(reason='runtime_recover', new_endpoint='')
     _invalidate_task_caches()
@@ -780,9 +789,64 @@ async def recover_runtime():
 
 @app.post('/api/runtime/restart')
 async def restart_comfy():
+    if _handoff_lock.locked():
+        raise HTTPException(409, '正在执行同卡移交，请等待完成后再操作')
     res = await runtime.restart_comfy()
     _invalidate_task_caches()
     return res
+
+
+_handoff_lock = asyncio.Lock()
+
+
+@app.post('/api/runtime/adopt-llm', status_code=202)
+async def adopt_llm_to_image(request: Request):
+    """Hand off the live Colab GPU from LLM to Drawing (ComfyUI) without releasing the instance."""
+    raw = await request.body()
+    try:
+        body = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        raise HTTPException(400, '请求体不是有效的 JSON') from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, '请求体须为 JSON 对象')
+    mode = body.get('mode')
+    async with _handoff_lock:
+        llm_rt = _get_llm_runtime()
+        if runtime is None:
+            raise HTTPException(503, '绘画运行时尚未就绪')
+        if not llm_rt.handle.get('endpoint') or llm_rt.handle.get('state') not in {'ready', 'error'}:
+            raise HTTPException(409, '大模型当前没有可同卡移交的活跃实例')
+        if int(getattr(llm_rt, '_active_requests', 0) or 0) > 0:
+            raise HTTPException(409, '大模型当前有进行中的请求，请等待完成后再同卡切换')
+        try:
+            runtime.validate_adopt_target(llm_rt.handle, mode=mode)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        try:
+            handoff = await llm_rt.detach_for_handoff(target_label='绘画')
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        try:
+            accepted = runtime.reserve_adopt(handoff, mode=mode)
+        except Exception as exc:
+            # Target reserve_adopt guarantees local rollback on error; safe to restore source without dual ownership.
+            llm_rt.restore_from_handoff(handoff, f'同卡移交失败，已保留原实例：{exc}')
+            raise HTTPException(409, str(exc)) from None
+        # Broadcast source 'off' event only AFTER target holds ownership (zero-await handoff window).
+        await llm_rt._safe_event('off', handoff.get('_off_reason'))
+        try:
+            _reset_gpu_model_states(reason='handoff_to_image', new_endpoint='')
+            _invalidate_task_caches()
+        except Exception as exc:
+            log.warning('Post-adopt cache/model reset failed (ownership already transferred to image): %s', exc)
+        try:
+            spawn(runtime.adopt_bootstrap(handoff))
+        except Exception as exc:
+            runtime._save(state='error', ready_at=None, error=f'同卡接管后启动后台任务失败，已保留实例：{exc}')
+            raise HTTPException(500, f'同卡接管后启动失败，已保留实例：{exc}') from None
+        return accepted
 
 
 def _has_active_gpu_work():
@@ -1015,32 +1079,90 @@ async def update_llm_config(request: Request):
 
 @app.post('/api/llm/runtime/start', status_code=202)
 async def start_llm_runtime(request: Request):
+    if _handoff_lock.locked():
+        raise HTTPException(409, '正在执行同卡移交，请等待完成后再操作')
     raw = await request.body()
     body = json.loads(raw) if raw else {}
     rt = _get_llm_runtime()
-    try:
-        accepted = rt.reserve_start(body)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from None
-    except RuntimeError as exc:
-        raise HTTPException(409, str(exc)) from None
-    spawn(rt.start(body, reserved=True))
-    return accepted
+    async with _handoff_lock:
+        try:
+            accepted = rt.reserve_start(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        spawn(rt.start(body, reserved=True))
+        return accepted
 
 
 @app.post('/api/llm/runtime/stop')
 async def stop_llm_runtime():
+    if _handoff_lock.locked():
+        raise HTTPException(409, '正在执行同卡移交，请等待完成后再操作')
     return await _get_llm_runtime().stop(reason='手动关机', trigger='manual')
 
 
 @app.post('/api/llm/runtime/reset')
 async def reset_llm_runtime():
+    if _handoff_lock.locked():
+        raise HTTPException(409, '正在执行同卡移交，请等待完成后再操作')
     return await _get_llm_runtime().reset()
 
 
 @app.post('/api/llm/runtime/restart')
 async def restart_llm_runtime():
+    if _handoff_lock.locked():
+        raise HTTPException(409, '正在执行同卡移交，请等待完成后再操作')
     return await _get_llm_runtime().restart_server()
+
+
+@app.post('/api/llm/runtime/adopt-image', status_code=202)
+async def adopt_image_to_llm(request: Request):
+    """Hand off the live Colab GPU from Drawing (ComfyUI) to LLM without releasing the instance."""
+    raw = await request.body()
+    try:
+        body = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        raise HTTPException(400, '请求体不是有效的 JSON') from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, '请求体须为 JSON 对象')
+    async with _handoff_lock:
+        llm_rt = _get_llm_runtime()
+        if runtime is None:
+            raise HTTPException(503, '绘画运行时尚未就绪')
+        if _has_active_gpu_work():
+            raise HTTPException(409, '当前有正在进行的绘图任务或模型同步，请等待完成或取消后再同卡切换')
+        if not runtime.handle.get('endpoint') or runtime.handle.get('state') not in {'ready', 'error'}:
+            raise HTTPException(409, '绘画机器当前没有可同卡移交的活跃实例')
+        try:
+            llm_rt.validate_adopt_target(runtime.handle, body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        try:
+            handoff = await runtime.detach_for_handoff(target_label='LLM')
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        try:
+            accepted = llm_rt.reserve_adopt(handoff, body)
+        except Exception as exc:
+            # Target reserve_adopt guarantees local rollback on error; safe to restore source without dual ownership.
+            runtime.restore_from_handoff(handoff, f'同卡移交失败，已保留原实例：{exc}')
+            raise HTTPException(409, str(exc)) from None
+        # Broadcast source 'off' event only AFTER target holds ownership (zero-await handoff window).
+        await runtime._safe_event('off', handoff.get('_off_reason'))
+        try:
+            _reset_gpu_model_states(reason='handoff_to_llm', new_endpoint='')
+            _invalidate_task_caches()
+        except Exception as exc:
+            log.warning('Post-adopt cache/model reset failed (ownership already transferred to LLM): %s', exc)
+        try:
+            spawn(llm_rt.adopt_bootstrap(handoff))
+        except Exception as exc:
+            llm_rt._save(state='error', ready_at=None, error=f'同卡接管后启动后台任务失败，已保留实例：{exc}')
+            raise HTTPException(500, f'同卡接管后启动失败，已保留实例：{exc}') from None
+        return accepted
 
 
 @app.get('/api/llm/deploy-script')

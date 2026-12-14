@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Cpu, Power, ArrowUpRight, RefreshCw, Check, Terminal, RotateCcw, Coins } from 'lucide-react';
+import { Cpu, Power, ArrowUpRight, ArrowLeftRight, RefreshCw, Check, Terminal, RotateCcw, Coins } from 'lucide-react';
 import { api, list, post, enc } from '../api';
 import { Button, ErrorBox, Field, Section, Status, Fold, TaskStatus, TaskProgress, isTaskActive } from '../ui';
 import {
@@ -22,7 +22,7 @@ const GPU_HINTS = {
 
 const DEFAULT_FALLBACK_ORDER = ['G4', 'H100', 'A100', 'L4', 'T4'];
 
-export default function Machine({ runtime, runtimeError, runtimeAction, settings, tasks, models = [], workflows = [], refresh, openSettings }) {
+export default function Machine({ runtime, llmRuntime, runtimeError, runtimeAction, settings, tasks, models = [], workflows = [], refresh, navigate, setNotice, openSettings }) {
   const [gpus, setGpus] = useState([]);
   const [gpuInfo, setGpuInfo] = useState(null);
   const [gpu, setGpu] = useState('');
@@ -110,11 +110,29 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
     runtimeAction();
     try {
       await post('/api/runtime/' + name, body);
-      await refresh(['runtime']);
+      await refresh(['runtime', 'llm_runtime', 'cu_summary']);
       loadGpus();
     } catch (e) {
       setError(e.message);
-      await refresh(['runtime']);
+      await refresh(['runtime', 'llm_runtime']);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const handoffToLlm = async () => {
+    if (!confirm('将停止 ComfyUI 清空显存，保留当前 Colab GPU 实例不退卡，按大模型页当前配置启动 LLM，确定切换？')) return;
+    setBusy('handoff-llm');
+    setError('');
+    runtimeAction();
+    try {
+      await post('/api/llm/runtime/adopt-image', {});
+      await refresh(['runtime', 'llm_runtime', 'cu_summary']);
+      setNotice?.('已同卡移交至大模型工作台，正在启动 LLM 服务…');
+      navigate?.('llm');
+    } catch (e) {
+      setError(e.message);
+      await refresh(['runtime', 'llm_runtime']);
     } finally {
       setBusy('');
     }
@@ -194,6 +212,9 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
   const totalImgCu = runtime?.total_cu_used ?? imgScopeCu?.total_cu_used ?? 0;
   const sharedAccount = Boolean(runtime?.shared_account || llmScopeCu?.active);
   const activeTasks = tasks.filter(isTaskActive);
+  const llmActiveStates = ['allocating', 'waiting_for_capacity', 'bootstrapping', 'downloading_binary', 'downloading_model', 'starting_llm', 'ready', 'stopping', 'allocation_unknown'];
+  const llmReadyToAdopt = !active && !needsReset && Boolean(llmRuntime?.endpoint) && ['ready', 'error'].includes(llmRuntime?.state);
+  const canHandoffToLlm = ready && !llmRuntime?.endpoint && !llmActiveStates.includes(llmRuntime?.state);
 
   return (
     <div className="machine-layout">
@@ -504,7 +525,7 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
           </div>
 
           <ErrorBox error={error} />
-          <div className="row actions">
+          <div className="row actions wrap">
             {!active && !needsReset && (
               <Button
                 primary
@@ -528,6 +549,19 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
                 {busy === 'start' ? '正在申请…' : uncertain ? '正在确认状态…' : autoRetry ? '开始抢卡开机' : '申请开机'}
               </Button>
             )}
+            {llmReadyToAdopt && (
+              <Button
+                onClick={() => {
+                  if (confirm(`将停止大模型服务并保留当前 Colab ${llmRuntime?.gpu || 'GPU'} 实例不退卡，直接切换为 ComfyUI 绘画，确定继续？`)) {
+                    action('adopt-llm', { mode });
+                  }
+                }}
+                disabled={!!busy || switchingAccount}
+              >
+                <ArrowLeftRight size={16} />
+                {busy === 'adopt-llm' ? '正在同卡接管…' : `同卡接管 LLM 的 ${llmRuntime?.gpu || 'GPU'}`}
+              </Button>
+            )}
             {active && (
               <Button
                 onClick={() => {
@@ -549,6 +583,12 @@ export default function Machine({ runtime, runtimeError, runtimeAction, settings
               <Button onClick={() => action('restart')} disabled={!!busy || uncertain}>
                 <RefreshCw size={16} />
                 重启 ComfyUI
+              </Button>
+            )}
+            {canHandoffToLlm && (
+              <Button onClick={handoffToLlm} disabled={!!busy || uncertain || activeTasks.length > 0} title={activeTasks.length > 0 ? '请先等待或取消进行中的绘图任务' : '不释放 Colab 实例，直接停掉 ComfyUI 切换为大模型'}>
+                <ArrowLeftRight size={16} />
+                {busy === 'handoff-llm' ? '正在移交…' : '同卡切至 LLM'}
               </Button>
             )}
           </div>

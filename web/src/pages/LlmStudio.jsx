@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  Sparkles, Power, RefreshCw, RotateCcw, Copy, Check, Terminal,
+  Sparkles, Power, RefreshCw, RotateCcw, Copy, Check, Terminal, ArrowLeftRight,
   Send, Square, Trash2, KeyRound, Coins, Cpu, AlertTriangle, ChevronDown, Download, Cloud,
 } from 'lucide-react';
 import { IS_DEMO, api, post, patch, enc } from '../api';
@@ -87,6 +87,7 @@ export default function LlmStudio({
   models = [],
   modelDownloads = [],
   openModelDownloader,
+  navigate,
   refresh,
   setNotice,
   openSettings,
@@ -395,12 +396,29 @@ export default function LlmStudio({
     setError('');
     try {
       await post('/api/llm/runtime/' + name, body ?? {});
-      if (name === 'start') setDirty(false);
+      if (name === 'start' || name === 'adopt-image') setDirty(false);
       await refresh(['llm_runtime', 'cu_summary', 'runtime']);
       loadGpus();
     } catch (e) {
       setError(e.message);
-      await refresh(['llm_runtime']);
+      await refresh(['llm_runtime', 'runtime']);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const handoffToImage = async () => {
+    if (!confirm('将停止大模型服务清空显存，保留当前 Colab GPU 实例不退卡，直接切换为 ComfyUI 绘画，确定继续？')) return;
+    setBusy('handoff-image');
+    setError('');
+    try {
+      await post('/api/runtime/adopt-llm', {});
+      await refresh(['llm_runtime', 'cu_summary', 'runtime']);
+      setNotice?.('已同卡移交至绘画工作台，正在启动 ComfyUI…');
+      navigate?.('machine');
+    } catch (e) {
+      setError(e.message);
+      await refresh(['llm_runtime', 'runtime']);
     } finally {
       setBusy('');
     }
@@ -774,6 +792,19 @@ export default function LlmStudio({
                 {busy === 'start' ? '正在申请…' : uncertain ? '正在确认状态…' : `启动 ${form.gpu || 'L4'} 大模型服务`}
               </Button>
             )}
+            {!active && !needsReset && Boolean(runtime?.endpoint) && ['ready', 'error'].includes(runtime?.state) && (
+              <Button
+                onClick={() => {
+                  if (confirm(`将停止 ComfyUI 清空显存，保留当前 Colab ${runtime?.gpu || 'GPU'} 实例不退卡，直接按当前大模型配置启动，确定继续？`)) {
+                    action('adopt-image', buildConfigPayload());
+                  }
+                }}
+                disabled={!!busy || uncertain}
+              >
+                <ArrowLeftRight size={16} />
+                {busy === 'adopt-image' ? '正在同卡接管…' : `同卡接管绘画的 ${runtime?.gpu || 'GPU'}`}
+              </Button>
+            )}
             {active && (
               <Button
                 onClick={() => {
@@ -797,6 +828,12 @@ export default function LlmStudio({
               <Button onClick={() => action('restart')} disabled={!!busy || uncertain}>
                 <RefreshCw size={16} />
                 重启 {isNinfer ? 'ninfer-serve' : 'llama-server'}
+              </Button>
+            )}
+            {ready && !runtime?.endpoint && !['allocating', 'waiting_for_capacity', 'bootstrapping', 'syncing', 'starting', 'starting_comfy', 'ready', 'stopping', 'allocation_unknown'].includes(runtime?.state) && (
+              <Button onClick={handoffToImage} disabled={!!busy || uncertain || (llmRuntime?.active_requests ?? 0) > 0}>
+                <ArrowLeftRight size={16} />
+                {busy === 'handoff-image' ? '正在移交…' : '同卡切至绘画'}
               </Button>
             )}
           </div>
