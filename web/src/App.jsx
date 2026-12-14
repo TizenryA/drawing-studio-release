@@ -619,7 +619,7 @@ export default function App() {
         <ErrorBox error={errors.runtime} retry={() => refresh(['runtime'])} />
         <div hidden={page !== 'machine'}>
           <ErrorBoundary name="machine" title="机器与额度页面渲染异常">
-            <Machine {...common} openSettings={() => setSettingsOpen(true)} />
+            <Machine {...common} llmRuntime={llmRuntime} navigate={navigate} setNotice={setNotice} openSettings={() => setSettingsOpen(true)} />
           </ErrorBoundary>
         </div>
         <div hidden={page !== 'llm'}>
@@ -634,6 +634,7 @@ export default function App() {
               models={models}
               modelDownloads={modelDownloads}
               openModelDownloader={openModelDownloader}
+              navigate={navigate}
               refresh={refresh}
               setNotice={setNotice}
               openSettings={() => setSettingsOpen(true)}
