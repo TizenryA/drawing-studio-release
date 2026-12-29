@@ -1,12 +1,21 @@
-# Drawing Studio (`v1.1.1`) 源码与架构交接文档
+# Drawing Studio (`v1.2.1`) 源码与架构交接文档
 
-本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.1.1` 公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
+本文档面向接手维护、二次开发或独立部署 **Drawing Studio** 的工程师，基于 `v1.2.1` 公开版源码编写，所有路由、字段、模块职责、工作流清单与约束条件均与当前源码逐一对应。
 
 ---
 
 ## 1. 版本基线与演进历史
 
-- **源码基线版本**：`1.1.1`（`backend/main.py` 中的 `FastAPI(..., version='1.1.1')`、`GET /api/health` 返回 `{"ok": true, "version": "1.1.1"}`、`web/package.json` 版本号 `1.1.1`、`android/app/build.gradle` `versionCode 10101` / `versionName "1.1.1"`）。
+- **源码基线版本**：`1.2.1`（`backend/main.py` 中的 `FastAPI(..., version='1.2.1')`、`GET /api/health` 返回 `{"ok": true, "version": "1.2.1"}`、`web/package.json` 版本号 `1.2.1`、`android/app/build.gradle` `versionCode 10201` / `versionName "1.2.1"`）。
+- **`1.2.0` → `1.2.1` 核心变更（全平台巡检修复与容错加固）**：
+  - **Android APK 升级与文件选择器修复**：`StudioServerService.java` 与 `MainActivity.java` 改为从 `PackageInfo` 动态读取 `versionCode` / `versionName`（移除遗留 `.extracted_10046` 与 `1.0.46` 硬编码），升级时同步刷新只读 `web/dist` 与 `workflows/`；`onShowFileChooser` 按 `getAcceptTypes()` 判断是否放开 `*/*` 以支持读取 OAuth `.json` 与导入工作流 JSON；`android_server.py` 改为动态版本种子标记。
+  - **Termux / macOS / Docker 打包修复**：`ops/termux-oneclick.sh` 改用 `${TMPDIR:-$PREFIX/tmp}` 替代硬编码 `/tmp/`；`ops/start-macos.command` 修复 `web/dist/index.html` 检测逻辑（原 `&&` 漏洞）、补充 `--noproxy '*'`、`PROBE_HOST` 与 `DRAWING_PRINT_INITIAL_PASSWORD=1`；`ops/backup.sh` 补充 `+x` 可执行权限；新增 `.dockerignore` 排除 `backend/test_*.py` 与缓存；发行打包补全 `android-termux.zip` 漏打的 `requirements-termux.txt` 与 `run-termux.sh`，并在 `macos.zip` 根目录提供 `start-macos.command`。
+  - **前端容错与噪声消除**：`<SettingsPanel>` 纳入支持 `asModal` / `onDismiss` 的 `<ErrorBoundary>` 包裹；Demo 横幅更新为 `58 个工作流预览`；`Machine.jsx` 与 `LlmStudio.jsx` 在 `colab_configured === false` 且目标槽位未配置时短路跳过无效的 `/runtime/gpus` 503 请求。
+- **`1.1.2` → `1.2.0` 核心变更（同卡切换、Issue #27 & 92 模型/50 预设工作流）**：
+  - 修复 Colab 直传 Drive PUT 400（`_MvBody` 定长请求体）、拦截 Civitai/HTML 登录页重定向并标记 8 个需 Token 的 LoRA（`requires_token=True`）。
+  - 扩展 `model_catalog.py` 至 92 个模型与 14 套官方包，覆盖全部 50 个内置预设工作流（含 19 个新工作流，总计 58 个含 8 个原生）；合并 Drawing ↔ LLM 同卡热切换（#26）。
+- **`1.1.1` → `1.1.2` 核心变更（Issues #17–#20 & 文档/截图升级）**：
+  - OpenAI Responses API 与 `/v1/models/{id}` 兼容、LLM 流式传输分块暂存清理与 SSE 保活、登录限流 `Retry-After`、异步 `scrypt`、Windows 前台托管优化及中英双语 README/Demo 截图。
 - **`1.1.0` → `1.1.1` 核心变更（内存泄漏修复、PR #13 & Issues #10–#16）**：
   - **流式上传有界内存重构 + Fake-IP / 代理 DNS 修复（Issue #16）**：[backend/model_downloader.py](./backend/model_downloader.py) 将默认分片调为 8 MiB（`DRAWING_DOWNLOAD_CHUNK_MB` `[1, 32]` MiB）、单次预分配 `bytearray`/`memoryview` 复用缓冲区 + `_iter_memoryview_slices` 流式 PUT + 持久化 `httpx.AsyncClient` / `requests.Session` + `_trim_process_memory()`，彻底消除多 GB 上传期间原生堆碎片暴涨；同时在设置代理或 `resolve_dns=False` 时跳过本地 DNS 校验，放行域名解析到 `198.18.0.0/15`（TUN Fake-IP）并保留字面私有 IP 拦截；
   - **PR #13 & NInfer 架构校验 & LLM Keep-Alive WebSocket 池（Issues #11.1 / #14 / #15）**：同步 `SPK1337` 新文件名与 SHA-256（含自动迁移），新增 `validate_ninfer_gpu_compatibility()` 阻止架构错配；[backend/llm_runtime.py](./backend/llm_runtime.py) 将内核 HTTP 操作移出 `_proxy_pool_lock`、升级长连接 WS 池与就绪预热、加入发送前单次重试、修复 `open_stream()` EOF 取消竞态并复用空闲槽位读取日志；
@@ -267,7 +276,7 @@ STUDIO_DIR=/opt/drawing-studio bash ops/backup.sh
    - 先运行 `ops/backup.sh` 完成在线备份。
    - 执行 `docker compose build && docker compose up -d`。
 3. **上线后验收**：
-   - 验证 `GET /api/health` 返回 `{"ok": true, "version": "1.1.1"}`。
+   - 验证 `GET /api/health` 返回 `{"ok": true, "version": "1.2.1"}`。
    - 验证登录态、`/api/runtime` 状态接管、`GET /api/gallery?page=1&limit=12` 列表及视频播放（206 Range）。
 4. **回滚方法**：
    - 若需回滚，先在无活跃任务时停止容器，切回旧镜像版本并恢复升级前备份的 `data/` 与 `compose.yaml`，再启动容器。

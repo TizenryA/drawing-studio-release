@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 VENV_DIR="$PROJECT_DIR/.venv"
 DEPS_STAMP="$VENV_DIR/.deps-termux-${VERSION}"
 
@@ -103,7 +103,7 @@ echo "  Stop anytime with Ctrl+C."
 (
   i=0
   while [ "$i" -lt 45 ]; do
-    if command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+    if command -v curl >/dev/null 2>&1 && curl -fsS --noproxy '*' "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
       echo ""
       echo "[Ready] Drawing Studio is live at http://127.0.0.1:${PORT}"
       if [ -f "$DRAWING_DATA/admin-password" ]; then

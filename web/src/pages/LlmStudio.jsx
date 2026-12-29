@@ -159,9 +159,21 @@ export default function LlmStudio({
 
   const targetAccount = form.account_id || llmRuntime?.colab_account || settings?.active_colab_account || 'default';
 
-  const loadGpus = async (accId = null) => {
+  const colabStateRef = useRef({ settings, colabAccounts, targetAccount });
+  colabStateRef.current = { settings, colabAccounts, targetAccount };
+
+  const loadGpus = async (accId = null, { force = false } = {}) => {
+    const cur = colabStateRef.current;
+    const target = accId || cur.targetAccount || '';
+    const isTargetConfigured = target
+      ? cur.colabAccounts.some(a => a.id === target && a.configured)
+      : Boolean(cur.settings?.colab_configured);
+    if (!force && cur.settings?.colab_configured === false && !isTargetConfigured) {
+      setGpus([]);
+      setGpuError('尚未绑定 Google Colab 账号，请先点击上方「前往设置完成授权」或右上角设置完成 OAuth 授权。');
+      return;
+    }
     try {
-      const target = accId || targetAccount || '';
       const q = target ? `?account_id=${enc(target)}` : '';
       const res = await api('/api/llm/runtime/gpus' + q);
       const list = Array.isArray(res) ? res : (res.gpus || []);
@@ -179,6 +191,18 @@ export default function LlmStudio({
     window.addEventListener('studio:refresh', listener);
     return () => window.removeEventListener('studio:refresh', listener);
   }, []);
+
+  const anyColabConfigured = Boolean(settings?.colab_configured) || colabAccounts.some(a => a.configured);
+  const prevColabConfiguredRef = useRef(anyColabConfigured);
+  useEffect(() => {
+    if (anyColabConfigured && !prevColabConfiguredRef.current) {
+      loadGpus(null, { force: true });
+    } else if (settings?.colab_configured === false && !anyColabConfigured) {
+      setGpus([]);
+      setGpuError('尚未绑定 Google Colab 账号，请先点击上方「前往设置完成授权」或右上角设置完成 OAuth 授权。');
+    }
+    prevColabConfiguredRef.current = anyColabConfigured;
+  }, [settings?.colab_configured, anyColabConfigured]);
 
   const {
     uncertain,

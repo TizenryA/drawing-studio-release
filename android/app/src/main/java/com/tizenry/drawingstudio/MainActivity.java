@@ -9,6 +9,7 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.media.MediaScannerConnection;
@@ -62,8 +63,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "1.0.46";
     private static final String PREFS_NAME = "drawing_studio_prefs";
+
+    private String getAppVersion() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null && pi.versionName != null && !pi.versionName.isEmpty()) {
+                return pi.versionName;
+            }
+        } catch (PackageManager.NameNotFoundException ignored) {
+        }
+        return "1.2.1";
+    }
     private static final String KEY_MODE = "run_mode";
     private static final String KEY_EMBEDDED_LAN = "embedded_lan";
     private static final String KEY_SERVER_URL = "server_url";
@@ -236,7 +247,7 @@ public class MainActivity extends Activity {
         ws.setLoadWithOverviewMode(true);
         ws.setSupportMultipleWindows(true);
         ws.setJavaScriptCanOpenWindowsAutomatically(true);
-        ws.setUserAgentString(ws.getUserAgentString() + " DrawingStudioAndroid/" + APP_VERSION);
+        ws.setUserAgentString(ws.getUserAgentString() + " DrawingStudioAndroid/" + getAppVersion());
 
         webView.addJavascriptInterface(new AndroidBridge(), "DrawingStudioAndroid");
 
@@ -344,12 +355,49 @@ public class MainActivity extends Activity {
                 Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("*/*");
-                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
+
+                String[] acceptTypes = (params != null) ? params.getAcceptTypes() : null;
+                boolean hasNonEmptyAccept = false;
+                boolean wantsJson = false;
+                boolean onlyMedia = true;
+                List<String> mediaMimes = new ArrayList<>();
+                if (acceptTypes != null) {
+                    for (String raw : acceptTypes) {
+                        if (raw == null) continue;
+                        for (String part : raw.split(",")) {
+                            String token = part.trim().toLowerCase(Locale.ROOT);
+                            if (token.isEmpty()) continue;
+                            hasNonEmptyAccept = true;
+                            if (token.contains("json")) {
+                                wantsJson = true;
+                                onlyMedia = false;
+                            } else if (token.equals("*/*") || token.equals("*")) {
+                                onlyMedia = false;
+                            } else if (token.startsWith("image/") || token.startsWith("video/")) {
+                                if (!mediaMimes.contains(token)) mediaMimes.add(token);
+                            } else if (token.matches("\\.(png|jpe?g|webp|gif|bmp|avif)")) {
+                                if (!mediaMimes.contains("image/*")) mediaMimes.add("image/*");
+                            } else if (token.matches("\\.(mp4|webm|mov|mkv|avi)")) {
+                                if (!mediaMimes.contains("video/*")) mediaMimes.add("video/*");
+                            } else {
+                                onlyMedia = false;
+                            }
+                        }
+                    }
+                }
+
+                String chooserTitle;
+                if (hasNonEmptyAccept && onlyMedia && !mediaMimes.isEmpty()) {
+                    intent.putExtra(Intent.EXTRA_MIME_TYPES, mediaMimes.toArray(new String[0]));
+                    chooserTitle = "选择参考图或视频";
+                } else {
+                    chooserTitle = wantsJson ? "选择 JSON 文件" : "选择文件";
+                }
                 if (params != null && params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
                     intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 }
                 try {
-                    startActivityForResult(Intent.createChooser(intent, "选择参考图或视频"), FILE_CHOOSER_REQ);
+                    startActivityForResult(Intent.createChooser(intent, chooserTitle), FILE_CHOOSER_REQ);
                 } catch (Exception ex) {
                     filePathCallback.onReceiveValue(null);
                     filePathCallback = null;
@@ -450,7 +498,7 @@ public class MainActivity extends Activity {
                 + ".btn{margin-top:16px;border:0;border-radius:10px;padding:10px 16px;background:#374151;color:#f9fafb;font-size:13px;cursor:pointer}"
                 + "</style></head><body><div class='card'>"
                 + "<div class='spin'></div>"
-                + "<h2>正在启动内置 Drawing Studio v" + APP_VERSION + "</h2>"
+                + "<h2>正在启动内置 Drawing Studio v" + getAppVersion() + "</h2>"
                 + "<p>首次启动需解压预置工作流与初始化本地 Python / SQLite 引擎，通常需要 3~8 秒...</p>"
                 + "<button class='btn' onclick='window.DrawingStudioAndroid.openServerSettings()'>切换远程服务器</button>"
                 + "</div></body></html>";
@@ -629,7 +677,7 @@ public class MainActivity extends Activity {
         modeGroup.setOnCheckedChangeListener((g, id) -> syncVisibility.run());
 
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("运行模式与服务器 · Drawing Studio v" + APP_VERSION)
+                .setTitle("运行模式与服务器 · Drawing Studio v" + getAppVersion())
                 .setView(scroll)
                 .setPositiveButton("保存并应用", (d, w) -> {
                     if (rbEmbedded.isChecked()) {
@@ -888,7 +936,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String getAppVersion() {
-            return APP_VERSION;
+            return MainActivity.this.getAppVersion();
         }
 
         @JavascriptInterface

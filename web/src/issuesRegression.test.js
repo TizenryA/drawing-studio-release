@@ -375,3 +375,22 @@ test('README & docs/screenshots assets resolve to existing non-empty files', () 
     }
   }
 });
+
+test('v1.2.1: SettingsPanel ErrorBoundary, demo banner count (58), and unconfigured GPU request guard', () => {
+  const uiJsx = fs.readFileSync(path.join(ROOT, 'web/src/ui.jsx'), 'utf8');
+  assert.match(uiJsx, /this\.props\.asModal/);
+  assert.match(uiJsx, /this\.props\.onDismiss/);
+
+  const appJsx = fs.readFileSync(path.join(ROOT, 'web/src/App.jsx'), 'utf8');
+  assert.match(appJsx, /<ErrorBoundary name="settings"[^>]*asModal onDismiss=\{\(\) => setSettingsOpen\(false\)\}>\s*<SettingsPanel/);
+  assert.match(appJsx, /58 个工作流预览/);
+  assert.doesNotMatch(appJsx, /39 个公开工作流预览/);
+
+  const machineJsx = fs.readFileSync(path.join(ROOT, 'web/src/pages/Machine.jsx'), 'utf8');
+  assert.match(machineJsx, /colab_configured === false && !isTargetConfigured/);
+  assert.match(machineJsx, /colabStateRef/);
+
+  const llmJsx = fs.readFileSync(path.join(ROOT, 'web/src/pages/LlmStudio.jsx'), 'utf8');
+  assert.match(llmJsx, /colab_configured === false && !isTargetConfigured/);
+  assert.match(llmJsx, /colabStateRef/);
+});

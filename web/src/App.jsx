@@ -562,7 +562,7 @@ export default function App() {
         <div className="demo-banner" role="region" aria-label="在线演示说明">
           <div className="demo-banner-text">
             <span className="demo-badge">DEMO 预览</span>
-            <span>当前为浏览器本地模拟状态（零算力消耗），支持模拟出图、MOSS 坐标排版与 39 个公开工作流预览</span>
+            <span>当前为浏览器本地模拟状态（零算力消耗），支持模拟出图、MOSS 坐标排版与 58 个工作流预览</span>
           </div>
           <div className="demo-banner-actions">
             <button type="button" className="demo-banner-btn" onClick={handleResetDemo}>重置演示</button>
@@ -713,7 +713,9 @@ export default function App() {
       )}
       {notice && <div className="toast" role="status"><Check size={16} />{notice}</div>}
       {settingsOpen && (
-        <SettingsPanel settings={settings} theme={theme} setTheme={setTheme} onClose={() => setSettingsOpen(false)} refresh={refresh} setNotice={setNotice} initialError={errors.settings} />
+        <ErrorBoundary name="settings" title="设置弹窗渲染异常" asModal onDismiss={() => setSettingsOpen(false)}>
+          <SettingsPanel settings={settings} theme={theme} setTheme={setTheme} onClose={() => setSettingsOpen(false)} refresh={refresh} setNotice={setNotice} initialError={errors.settings} />
+        </ErrorBoundary>
       )}
       {login && (
         <div className="login-backdrop">

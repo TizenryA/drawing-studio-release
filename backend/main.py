@@ -249,7 +249,7 @@ async def lifespan(app):
         task.cancel()
 
 
-app = FastAPI(title='Drawing Studio', version='1.2.0', lifespan=lifespan)
+app = FastAPI(title='Drawing Studio', version='1.2.1', lifespan=lifespan)
 
 
 @app.middleware('http')
@@ -287,7 +287,7 @@ async def runtime_error(request, exc):
 
 @app.get('/api/health')
 async def health():
-    return {'ok': True, 'version': '1.2.0'}
+    return {'ok': True, 'version': '1.2.1'}
 
 
 @app.get('/api/auth/status')

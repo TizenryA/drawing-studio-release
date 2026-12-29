@@ -107,8 +107,15 @@ def seed_bundled_workflows(root_dir: Path, data_dir: Path) -> int:
         if not target.exists():
             shutil.copy2(item, target)
             copied += 1
-    stamp = data_dir / '.workflows-seeded-1.0.46'
-    stamp.write_text('1.0.46\n')
+    version = '1.2.1'
+    try:
+        from backend.main import app as _app
+        if getattr(_app, 'version', None):
+            version = str(_app.version)
+    except Exception:
+        pass
+    stamp = data_dir / f'.workflows-seeded-{version}'
+    stamp.write_text(f'{version}\n', encoding='utf-8')
     return copied
 
 

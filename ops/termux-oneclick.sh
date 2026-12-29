@@ -5,11 +5,11 @@ set -euo pipefail
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/TizenryA/drawing-studio-release/main/ops/termux-oneclick.sh | bash
 # Optional env vars:
-#   DRAWING_VERSION=1.2.0
+#   DRAWING_VERSION=1.2.1
 #   DRAWING_STUDIO_DIR="$HOME/drawing-studio"
 #   GITHUB_PROXY="https://ghproxy.net/"   # optional GitHub download accelerator prefix
 
-VERSION="${DRAWING_VERSION:-1.2.0}"
+VERSION="${DRAWING_VERSION:-1.2.1}"
 TARGET_DIR="${DRAWING_STUDIO_DIR:-$HOME/drawing-studio}"
 GITHUB_REPO="TizenryA/drawing-studio-release"
 ZIP_NAME="drawing-studio-${VERSION}-android-termux.zip"
@@ -33,8 +33,16 @@ if command -v pkg >/dev/null 2>&1; then
   pkg install -y curl unzip python python-pip python-pillow ffmpeg openssl
 fi
 
-TMP_ZIP="$(mktemp "/tmp/drawing-studio-${VERSION}-XXXXXX.zip")"
-TMP_EXTRACT="$(mktemp -d "/tmp/drawing-studio-extract-XXXXXX")"
+WORK_TMP="${TMPDIR:-}"
+if [ -z "$WORK_TMP" ] || [ ! -d "$WORK_TMP" ]; then
+  if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/tmp" ]; then
+    WORK_TMP="$PREFIX/tmp"
+  else
+    WORK_TMP="/tmp"
+  fi
+fi
+TMP_ZIP="$(mktemp "$WORK_TMP/drawing-studio-${VERSION}-XXXXXX.zip")"
+TMP_EXTRACT="$(mktemp -d "$WORK_TMP/drawing-studio-extract-XXXXXX")"
 cleanup_dl() {
   rm -f "$TMP_ZIP"
   rm -rf "$TMP_EXTRACT"

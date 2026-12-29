@@ -133,18 +133,37 @@ export class ErrorBoundary extends React.Component {
 
   render() {
     if (this.state.error) {
-      return (
+      const content = (
         <div className="panel" role="alert">
           <div className="error" style={{ marginBottom: 12 }}>
             <AlertCircle size={17} />
             <span>{this.props.title || '页面渲染发生异常'}：{this.state.error?.message || '未知错误'}</span>
           </div>
-          <div className="row" style={{ gap: '8px' }}>
+          <div className="row wrap" style={{ gap: '8px' }}>
             <Button primary onClick={() => this.setState({ error: null })}>重试渲染</Button>
             <Button onClick={() => window.location.reload()}>刷新页面</Button>
+            {this.props.onDismiss && (
+              <Button onClick={() => { this.setState({ error: null }); this.props.onDismiss(); }}>关闭</Button>
+            )}
           </div>
         </div>
       );
+      if (this.props.asModal) {
+        return (
+          <div className="modal-backdrop">
+            <section className="modal" role="dialog" aria-modal="true" aria-label={this.props.title || '异常提示'}>
+              <header className="modal-header">
+                <h2>{this.props.title || '页面渲染异常'}</h2>
+                {this.props.onDismiss && (
+                  <IconButton icon={X} label="关闭弹窗" onClick={() => { this.setState({ error: null }); this.props.onDismiss(); }} />
+                )}
+              </header>
+              <div className="modal-content">{content}</div>
+            </section>
+          </div>
+        );
+      }
+      return content;
     }
     return this.props.children;
   }

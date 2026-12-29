@@ -7,6 +7,8 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.content.res.AssetManager;
 import android.os.Build;
@@ -41,7 +43,28 @@ public class StudioServerService extends Service {
 
     private static final String CHANNEL_ID = "drawing_studio_server";
     private static final int NOTIFICATION_ID = 1046;
-    private static final String EXTRACT_STAMP = ".extracted_10046";
+
+    private String getAppVersionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null && pi.versionName != null && !pi.versionName.isEmpty()) {
+                return pi.versionName;
+            }
+        } catch (PackageManager.NameNotFoundException ignored) {
+        }
+        return "1.2.1";
+    }
+
+    private long getAppVersionCode() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null) {
+                return Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? pi.getLongVersionCode() : pi.versionCode;
+            }
+        } catch (PackageManager.NameNotFoundException ignored) {
+        }
+        return 10201L;
+    }
 
     private static volatile String currentState = STATE_IDLE;
     private static volatile String lastError = "";
@@ -221,16 +244,21 @@ public class StudioServerService extends Service {
     }
 
     private void extractStudioAssetsIfNeeded(File rootDir) throws IOException {
-        File stamp = new File(rootDir, EXTRACT_STAMP);
+        String stampName = ".extracted_" + getAppVersionCode();
+        File stamp = new File(rootDir, stampName);
         File distIndex = new File(rootDir, "web/dist/index.html");
         if (stamp.isFile() && distIndex.isFile()) {
             return;
         }
 
-        // Remove stale old stamp & frontend bundle so updated hashes stay clean
+        // Remove stale old stamp, frontend bundle, and read-only bundled workflows (never touch dataDir/workflows)
         File oldDist = new File(rootDir, "web/dist");
         if (oldDist.exists()) {
             deleteRecursive(oldDist);
+        }
+        File oldWorkflows = new File(rootDir, "workflows");
+        if (oldWorkflows.exists()) {
+            deleteRecursive(oldWorkflows);
         }
         if (rootDir.exists()) {
             File[] children = rootDir.listFiles();
@@ -247,7 +275,7 @@ public class StudioServerService extends Service {
 
         copyAssetTree(getAssets(), "studio", rootDir);
         try (FileOutputStream fos = new FileOutputStream(stamp)) {
-            fos.write("1.0.46\n".getBytes());
+            fos.write((getAppVersionName() + "\n").getBytes());
         }
     }
 
@@ -334,7 +362,7 @@ public class StudioServerService extends Service {
         ).build();
 
         return new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("Drawing Studio v1.0.46")
+                .setContentTitle("Drawing Studio v" + getAppVersionName())
                 .setContentText(text)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setOngoing(true)

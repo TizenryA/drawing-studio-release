@@ -1,0 +1,12 @@
+.git
+.venv
+node_modules
+web/node_modules
+web/dist-demo
+android
+docs
+data
+config/private
+backend/test_*.py
+**/__pycache__
+**/*.pyc

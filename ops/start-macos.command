@@ -42,7 +42,7 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
   echo "       You can install it anytime with: brew install ffmpeg"
 fi
 
-if [ ! -d "$PROJECT_DIR/web/dist" ] && [ ! -f "$PROJECT_DIR/web/dist/index.html" ]; then
+if [ ! -f "$PROJECT_DIR/web/dist/index.html" ]; then
   echo "[Error] Missing web/dist/index.html. Please use the prebuilt/macOS release bundle or run 'cd web && npm ci && npm run build'."
   printf "Press Enter to exit..."
   read -r _
@@ -50,7 +50,7 @@ if [ ! -d "$PROJECT_DIR/web/dist" ] && [ ! -f "$PROJECT_DIR/web/dist/index.html"
 fi
 
 VENV_DIR="$PROJECT_DIR/.venv"
-DEPS_STAMP="$VENV_DIR/.deps-1.2.0"
+DEPS_STAMP="$VENV_DIR/.deps-1.2.1"
 
 if [ ! -d "$VENV_DIR" ]; then
   echo "[Setup] Creating Python virtual environment with $PYTHON_BIN ..."
@@ -73,10 +73,16 @@ HOST="${HOST:-127.0.0.1}"
 export DRAWING_DATA="$PROJECT_DIR/data"
 export DRAWING_COLAB_CREDENTIALS="$PROJECT_DIR/config/private/colab.json"
 export DRAWING_DRIVE_CREDENTIALS="$PROJECT_DIR/config/private/drive.json"
+export DRAWING_PRINT_INITIAL_PASSWORD=1
 export PYTHONUNBUFFERED=1
 
+PROBE_HOST="$HOST"
+case "$HOST" in
+  0.0.0.0|::|"[::]") PROBE_HOST="127.0.0.1" ;;
+esac
+
 echo "============================================================"
-echo "  Drawing Studio v1.2.0 (macOS Native Launcher)"
+echo "  Drawing Studio v1.2.1 (macOS Native Launcher)"
 echo "  Architecture : $(uname -m)"
 echo "  Listen URL   : http://${HOST}:${PORT}"
 echo "  Data Dir     : $DRAWING_DATA"
@@ -91,14 +97,14 @@ echo "============================================================"
 (
   i=0
   while [ "$i" -lt 40 ]; do
-    if command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+    if command -v curl >/dev/null 2>&1 && curl -fsS --noproxy '*' "http://${PROBE_HOST}:${PORT}/api/health" >/dev/null 2>&1; then
       echo ""
-      echo "[Ready] Drawing Studio is running at http://127.0.0.1:${PORT}"
+      echo "[Ready] Drawing Studio is running at http://${PROBE_HOST}:${PORT}"
       if [ -f "$DRAWING_DATA/admin-password" ]; then
         echo "[Login] Password file: $DRAWING_DATA/admin-password"
       fi
       if command -v open >/dev/null 2>&1; then
-        open "http://127.0.0.1:${PORT}" >/dev/null 2>&1 || true
+        open "http://${PROBE_HOST}:${PORT}" >/dev/null 2>&1 || true
       fi
       break
     fi

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Cpu, Power, ArrowUpRight, ArrowLeftRight, RefreshCw, Check, Terminal, RotateCcw, Coins } from 'lucide-react';
 import { api, list, post, enc } from '../api';
 import { Button, ErrorBox, Field, Section, Status, Fold, TaskStatus, TaskProgress, isTaskActive } from '../ui';
@@ -48,9 +48,21 @@ export default function Machine({ runtime, llmRuntime, runtimeError, runtimeActi
         { id: 'default', label: '主账号 (default)', configured: !!settings?.colab_configured, account_email: settings?.colab_account_email || '' },
       ];
 
-  const loadGpus = async (accountId = null) => {
+  const colabStateRef = useRef({ settings, colabAccounts, colabAccount });
+  colabStateRef.current = { settings, colabAccounts, colabAccount };
+
+  const loadGpus = async (accountId = null, { force = false } = {}) => {
+    const cur = colabStateRef.current;
+    const targetAcc = accountId || cur.colabAccount || cur.settings?.active_colab_account || '';
+    const isTargetConfigured = targetAcc
+      ? cur.colabAccounts.some(a => a.id === targetAcc && a.configured)
+      : Boolean(cur.settings?.colab_configured);
+    if (!force && cur.settings?.colab_configured === false && !isTargetConfigured) {
+      setGpus([]);
+      setGpuError('尚未绑定 Google Colab 账号，请先点击上方「前往设置完成授权」或右上角设置完成 OAuth 授权。');
+      return;
+    }
     try {
-      const targetAcc = accountId || colabAccount || settings?.active_colab_account || '';
       const q = targetAcc ? `?account_id=${enc(targetAcc)}` : '';
       const response = await api('/api/runtime/gpus' + q);
       const result = Array.isArray(response) ? response : list(response.gpus);
@@ -79,6 +91,18 @@ export default function Machine({ runtime, llmRuntime, runtimeError, runtimeActi
     window.addEventListener('studio:refresh', listener);
     return () => window.removeEventListener('studio:refresh', listener);
   }, []);
+
+  const anyColabConfigured = Boolean(settings?.colab_configured) || colabAccounts.some(a => a.configured);
+  const prevColabConfiguredRef = useRef(anyColabConfigured);
+  useEffect(() => {
+    if (anyColabConfigured && !prevColabConfiguredRef.current) {
+      loadGpus(null, { force: true });
+    } else if (settings?.colab_configured === false && !anyColabConfigured) {
+      setGpus([]);
+      setGpuError('尚未绑定 Google Colab 账号，请先点击上方「前往设置完成授权」或右上角设置完成 OAuth 授权。');
+    }
+    prevColabConfiguredRef.current = anyColabConfigured;
+  }, [settings?.colab_configured, anyColabConfigured]);
 
   useEffect(() => {
     if (settings.mode) setMode(settings.mode);
