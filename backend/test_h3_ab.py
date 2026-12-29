@@ -19,8 +19,14 @@ class H3WorkflowCatalog(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         store = WorkflowStore(Path(tmp.name))
         files = sorted(WORKFLOWS_DIR.glob("h3-*.json"))
-        self.assertEqual(len(files), 16, "Expected 8 Ref2VA + 4 Route A + 4 Route B H3 workflows")
-        for path in files:
+        legacy_files = [
+            p for p in files
+            if not p.stem.startswith("h3-image-")
+            and not p.stem.endswith("-v2")
+            and p.stem != "h3-fl2va-pruned-bf16-sol-g4"
+        ]
+        self.assertEqual(len(legacy_files), 16, "Expected 8 Ref2VA + 4 Route A + 4 Route B legacy H3 workflows")
+        for path in legacy_files:
             record = json.loads(path.read_text("utf-8"))
             name = record["name"]
             unet = next(n["inputs"]["unet_name"] for n in record["workflow"].values() if n["class_type"] == "UNETLoader")
@@ -33,6 +39,16 @@ class H3WorkflowCatalog(unittest.TestCase):
             store.save(record)
             built = store.build({"workflow_id": record["id"]})
             self.assertEqual(built["params"]["fps"], 24)
+            self.assertTrue(built["output_nodes"])
+
+        # All extra v1.2.0 H3 video/image workflows must also load and build cleanly
+        extra_files = [p for p in files if p not in legacy_files]
+        self.assertEqual(len(extra_files), 10)
+        for path in extra_files:
+            record = json.loads(path.read_text("utf-8"))
+            store.save(record)
+            built = store.build({"workflow_id": record["id"]})
+            self.assertTrue(built["prompt"])
             self.assertTrue(built["output_nodes"])
 
 

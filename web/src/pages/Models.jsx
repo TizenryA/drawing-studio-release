@@ -791,6 +791,11 @@ function ModelDownloadModal({ initialOpts, workflows, onClose, onStarted }) {
                         <div className="row wrap" style={{ gap: '6px', alignItems: 'center' }}>
                           <strong className="truncate">{m.name}</strong>
                           <span className="pill tone-muted">{m.kind}</span>
+                          {m.requires_token && (
+                            <span className="pill tone-warn">
+                              {m.source_type === 'civitai' ? '需 Civitai Token' : '需 Token'}
+                            </span>
+                          )}
                           <small className="muted">{m.approx_gb} GB</small>
                           {m.installed && <span className="pill tone-ok"><Check size={11} /> 已入库</span>}
                         </div>
@@ -799,7 +804,14 @@ function ModelDownloadModal({ initialOpts, workflows, onClose, onStarted }) {
                       <Button
                         className="mini-btn"
                         disabled={!!busyKey}
-                        onClick={() => submitDownload(`cat:${m.id}`, { catalog_ids: [m.id] }, m.filename)}
+                        onClick={() => {
+                          if (m.requires_token && m.source_type === 'civitai' && !civitaiToken.trim()) {
+                            setShowTokens(true);
+                            setError('该 Civitai 模型需要登录鉴权，请先在下方填写 Civitai API Token（可在 civitai.com/user/account 生成）后再下载');
+                            return;
+                          }
+                          submitDownload(`cat:${m.id}`, { catalog_ids: [m.id] }, m.filename);
+                        }}
                       >
                         <Download size={13} />
                         {busyKey === `cat:${m.id}` ? '入队中…' : m.installed ? '重传' : '下载'}

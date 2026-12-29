@@ -167,14 +167,22 @@ class DriveAndCatalogTests(unittest.TestCase):
         )
         self.assertEqual(resolved['manual'], [])
 
-        # Verify H3 workflow separates official models vs community VAE/LoRA hints cleanly
+        # Verify H3 workflow resolves all models including community VAE/LoRA directly from catalog
         h3_wf = json.loads((ROOT_DIR / 'workflows' / 'h3-studio-fast8-mystic-v5-int8.json').read_text(encoding='utf-8'))
         h3_res = resolve_workflow_downloads(h3_wf, [])
         h3_dl = {m['filename'] for m in h3_res['downloadable']}
         self.assertIn('minimax_h3_ref2va_pruned_int8_convrot.safetensors', h3_dl)
         self.assertIn('qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors', h3_dl)
-        h3_manual = {m['filename'] for m in h3_res['manual']}
-        self.assertIn('MysticXXX_MMH3-V5-ref2va.safetensors', h3_manual)
+        self.assertIn('MysticXXX_MMH3-V5-ref2va.safetensors', h3_dl)
+        self.assertIn('minimax_h3_video_vae_dully_seamless_v1_int8convrot.safetensors', h3_dl)
+        self.assertEqual(h3_res['manual'], [])
+
+        # Synthetic workflow with an unknown filename still exercises the manual branch
+        syn_res = resolve_workflow_downloads({
+            'id': 'syn-manual-test',
+            'workflow': {'1': {'class_type': 'LoraLoaderModelOnly', 'inputs': {'lora_name': 'private_custom_lora_xyz.safetensors'}}},
+        }, [])
+        self.assertEqual({m['filename'] for m in syn_res['manual']}, {'private_custom_lora_xyz.safetensors'})
 
     def test_url_parser_hf_mirror_and_civitai(self):
         hf = parse_model_source_url(
@@ -353,7 +361,7 @@ class BootstrapAndVpsFixesTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.object(llm_bootstrap, '_alive', side_effect=[True, False, False]),
                 patch.object(llm_bootstrap, 'Path', side_effect=lambda p: fake_proc / 'cmdline' if str(p) == '/proc/99999/cmdline' else Path(p)),
-                patch.object(llm_bootstrap.os, 'killpg', side_effect=lambda pid, sig: killed.append((pid, sig))),
+                patch.object(llm_bootstrap.os, 'killpg', side_effect=lambda pid, sig: killed.append((pid, sig)), create=True),
             ):
                 llm_bootstrap._kill_pid(99999)
                 self.assertEqual(len(killed), 1)

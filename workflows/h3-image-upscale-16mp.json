@@ -1,0 +1,304 @@
+{
+  "id": "h3-image-upscale-16mp",
+  "name": "H3-Image 生成式超分 [W4A8] · 8-16MP · LCM + Ostris VAE",
+  "mode": "img2img",
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_image_pruned_w4a8.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "H3-Image W4A8 UNET"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3-VL 32B Heretic NVFP4"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "ostris_h3_image_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "Ostris H3-Image VAE (FP16)"
+      }
+    },
+    "12": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "input.png"
+      },
+      "_meta": {
+        "title": "待超分底图"
+      }
+    },
+    "6": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": [
+          "4",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "prompt": "Edit <Picture 1>: upscale and restore this image in crisp high-resolution detail, natural 50mm lens micro-texture, sharp clean edges, preserving exact identity, composition, colors, and lighting.",
+        "width": 2816,
+        "height": 2816,
+        "images.image_1": [
+          "12",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "生成式 8-16MP 超分条件"
+      }
+    },
+    "7": {
+      "class_type": "ConditioningZeroOut",
+      "inputs": {
+        "conditioning": [
+          "6",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "零化负向条件"
+      }
+    },
+    "9": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 6,
+        "cfg": 1.0,
+        "sampler_name": "lcm",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "1",
+          0
+        ],
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "6",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "KSampler (lcm/simple 6步)"
+      }
+    },
+    "10": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "9",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      },
+      "_meta": {
+        "title": "VAE 分块解码 (防 OOM)"
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "H3_Image_Upscale_16MP",
+        "images": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存超分图像"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": "6.prompt",
+    "width": "6.width",
+    "height": "6.height",
+    "image": "12.image",
+    "seed": "9.seed",
+    "steps": "9.steps",
+    "cfg": "9.cfg",
+    "sampler": "9.sampler_name",
+    "scheduler": "9.scheduler",
+    "denoise": "9.denoise",
+    "model": "1.unet_name",
+    "clip": "4.clip_name",
+    "vae": "5.vae_name"
+  },
+  "model_fields": {
+    "model": "diffusion_models",
+    "clip": "text_encoders",
+    "vae": "vae"
+  },
+  "import_notes": "利用 H3-Image 超大原生感受野实现 8~16MP 生成式老图修复与超分（无 PE、lcm/simple 6步、Ostris VAE + 分块解码）。L4 推荐 2048~2816，G4 可直拉 4096x4096。",
+  "source_workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_image_pruned_w4a8.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "H3-Image W4A8 UNET"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3-VL 32B Heretic NVFP4"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "ostris_h3_image_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "Ostris H3-Image VAE (FP16)"
+      }
+    },
+    "12": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "input.png"
+      },
+      "_meta": {
+        "title": "待超分底图"
+      }
+    },
+    "6": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": [
+          "4",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "prompt": "Edit <Picture 1>: upscale and restore this image in crisp high-resolution detail, natural 50mm lens micro-texture, sharp clean edges, preserving exact identity, composition, colors, and lighting.",
+        "width": 2816,
+        "height": 2816,
+        "images.image_1": [
+          "12",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "生成式 8-16MP 超分条件"
+      }
+    },
+    "7": {
+      "class_type": "ConditioningZeroOut",
+      "inputs": {
+        "conditioning": [
+          "6",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "零化负向条件"
+      }
+    },
+    "9": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 6,
+        "cfg": 1.0,
+        "sampler_name": "lcm",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "1",
+          0
+        ],
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "6",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "KSampler (lcm/simple 6步)"
+      }
+    },
+    "10": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "9",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      },
+      "_meta": {
+        "title": "VAE 分块解码 (防 OOM)"
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "H3_Image_Upscale_16MP",
+        "images": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存超分图像"
+      }
+    }
+  }
+}

@@ -1,0 +1,292 @@
+{
+  "id": "upscale-steppe-h3-video-2x",
+  "name": "Steppe H3 Video 2x [259M 4步] · 潜空间免二次采样放大",
+  "mode": "img2img",
+  "workflow": {
+    "1": {
+      "class_type": "LoadVideo",
+      "inputs": {
+        "file": "input.mp4"
+      },
+      "_meta": {
+        "title": "输入 H3 视频"
+      }
+    },
+    "2": {
+      "class_type": "GetVideoComponents",
+      "inputs": {
+        "video": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "分离画面/音频/帧率"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_sol_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Sol VAE (FP16)"
+      }
+    },
+    "4": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "2",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "编码至 H3 视频 Latent"
+      }
+    },
+    "5": {
+      "class_type": "SteppeLoadUpscaler",
+      "inputs": {
+        "model_name": "steppe_h3_video_259M_4step.safetensors",
+        "dtype": "auto",
+        "compile": false,
+        "h3_tiling": "auto"
+      },
+      "_meta": {
+        "title": "Steppe H3 Video 259M 4-step"
+      }
+    },
+    "6": {
+      "class_type": "SteppeUpscaleLatent",
+      "inputs": {
+        "upscaler": [
+          "5",
+          0
+        ],
+        "latent": [
+          "4",
+          0
+        ],
+        "spatial": true,
+        "temporal": false,
+        "hff": -1.0,
+        "guidance": 1.0,
+        "steps": 0,
+        "seed": 1
+      },
+      "_meta": {
+        "title": "Steppe 2x 空间潜空间超分"
+      }
+    },
+    "7": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "6",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      },
+      "_meta": {
+        "title": "VAE 分块解码"
+      }
+    },
+    "8": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "7",
+          0
+        ],
+        "fps": [
+          "2",
+          2
+        ],
+        "audio": [
+          "2",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "合成音视频"
+      }
+    },
+    "9": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "8",
+          0
+        ],
+        "filename_prefix": "video/Steppe_H3_2x",
+        "format": "auto",
+        "format.codec": "auto"
+      },
+      "_meta": {
+        "title": "保存 2x 视频"
+      }
+    }
+  },
+  "mapping": {
+    "source_video": "1.file",
+    "video_vae": "3.vae_name",
+    "steppe_model": "5.model_name",
+    "spatial": "6.spatial",
+    "temporal": "6.temporal",
+    "seed": "6.seed"
+  },
+  "model_fields": {
+    "video_vae": "vae",
+    "steppe_model": "latent_upscale_models"
+  },
+  "import_notes": "使用 Steppe-H3-Video (259M 4-step) 在 H3 潜空间直接做 2× 空间超分（也可开 temporal=True 2× 插帧），无需再跑视频扩散重绘。完整保留原音频。依赖 ComfyUI-Steppe。",
+  "source_workflow": {
+    "1": {
+      "class_type": "LoadVideo",
+      "inputs": {
+        "file": "input.mp4"
+      },
+      "_meta": {
+        "title": "输入 H3 视频"
+      }
+    },
+    "2": {
+      "class_type": "GetVideoComponents",
+      "inputs": {
+        "video": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "分离画面/音频/帧率"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_sol_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Sol VAE (FP16)"
+      }
+    },
+    "4": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "2",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "编码至 H3 视频 Latent"
+      }
+    },
+    "5": {
+      "class_type": "SteppeLoadUpscaler",
+      "inputs": {
+        "model_name": "steppe_h3_video_259M_4step.safetensors",
+        "dtype": "auto",
+        "compile": false,
+        "h3_tiling": "auto"
+      },
+      "_meta": {
+        "title": "Steppe H3 Video 259M 4-step"
+      }
+    },
+    "6": {
+      "class_type": "SteppeUpscaleLatent",
+      "inputs": {
+        "upscaler": [
+          "5",
+          0
+        ],
+        "latent": [
+          "4",
+          0
+        ],
+        "spatial": true,
+        "temporal": false,
+        "hff": -1.0,
+        "guidance": 1.0,
+        "steps": 0,
+        "seed": 1
+      },
+      "_meta": {
+        "title": "Steppe 2x 空间潜空间超分"
+      }
+    },
+    "7": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "6",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      },
+      "_meta": {
+        "title": "VAE 分块解码"
+      }
+    },
+    "8": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "7",
+          0
+        ],
+        "fps": [
+          "2",
+          2
+        ],
+        "audio": [
+          "2",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "合成音视频"
+      }
+    },
+    "9": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "8",
+          0
+        ],
+        "filename_prefix": "video/Steppe_H3_2x",
+        "format": "auto",
+        "format.codec": "auto"
+      },
+      "_meta": {
+        "title": "保存 2x 视频"
+      }
+    }
+  }
+}

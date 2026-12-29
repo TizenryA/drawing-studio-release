@@ -52,7 +52,7 @@ KIND_ALIASES = {
 }
 MAX_STORED_JOBS = 200
 MAX_REDIRECTS = 10
-USER_AGENT = 'Mozilla/5.0 (DrawingStudio/1.1.2)'
+USER_AGENT = 'Mozilla/5.0 (DrawingStudio/1.2.0)'
 
 
 def _resolve_default_chunk_bytes() -> int:
@@ -161,7 +161,7 @@ def _validate_colab_url(target_url):
 
 def upstream_headers_for(target_url, offset=0):
     host = (urlsplit(target_url).hostname or '').lower()
-    hdrs = {'User-Agent': 'Mozilla/5.0 (DrawingStudio-Colab/1.1.2)'}
+    hdrs = {'User-Agent': 'Mozilla/5.0 (DrawingStudio-Colab/1.2.0)'}
     if hf_token and host in {'huggingface.co', 'www.huggingface.co', 'hf-mirror.com'}:
         hdrs['Authorization'] = 'Bearer ' + hf_token
     if civitai_token and host in {'civitai.com', 'www.civitai.com'}:
@@ -170,12 +170,39 @@ def upstream_headers_for(target_url, offset=0):
         hdrs['Range'] = f'bytes={offset}-'
     return hdrs
 
-def _iter_mv(mv, length):
-    pos = 0
-    while pos < length:
-        end = min(pos + slice_size, length)
-        yield bytes(mv[pos:end])
-        pos = end
+class _MvBody:
+    def __init__(self, mv, length):
+        self.mv = mv
+        self.length = length
+
+    def __len__(self):
+        return self.length
+
+    def __iter__(self):
+        pos = 0
+        while pos < self.length:
+            end = min(pos + slice_size, self.length)
+            yield bytes(self.mv[pos:end])
+            pos = end
+
+def _html_or_login_err(orig_url, final_url, content_type):
+    ct = str(content_type or '').split(';', 1)[0].strip().lower()
+    ohost = (urlsplit(str(orig_url or '')).hostname or '').lower()
+    fsp = urlsplit(str(final_url or ''))
+    fhost = (fsp.hostname or '').lower()
+    fpath = (fsp.path or '').lower()
+    is_html = ct in {'text/html', 'application/xhtml+xml'}
+    is_civitai = ('civitai.com' in ohost) or ('civitai.com' in fhost)
+    is_hf = ohost.endswith(('huggingface.co', 'hf-mirror.com')) or fhost.endswith(('huggingface.co', 'hf-mirror.com'))
+    is_civitai_login = fhost == 'auth.civitai.com' or (fhost.endswith('civitai.com') and '/login' in fpath)
+    is_hf_login = fhost.endswith(('huggingface.co', 'hf-mirror.com')) and '/login' in fpath
+    if is_civitai_login or (is_html and is_civitai):
+        return '该 Civitai 模型需要登录鉴权（上游重定向至登录页），请展开 Token 栏并填写 Civitai API Token 后重试'
+    if is_hf_login or (is_html and is_hf):
+        return '上游返回了 HTML 鉴权或错误页面而非模型文件，请检查链接是否有效或填写 Hugging Face Token 后重试'
+    if is_html:
+        return '上游返回了 HTML 网页而非模型二进制文件，请确认下载链接为真实文件直链'
+    return None
 
 def main():
     write_status(pid=os.getpid(), status='probing', downloaded_bytes=0, total_bytes=0, speed_bps=0)
@@ -197,8 +224,10 @@ def main():
                 nxt = f'{sp.scheme}://{sp.netloc}{nxt}'
             cur_url = nxt
             continue
-        if hr.status_code == 200:
-            total_bytes = int(hr.headers.get('content-length') or 0)
+        if hr.status_code == 200 and not _html_or_login_err(url, cur_url, hr.headers.get('content-type')):
+            cl = hr.headers.get('content-length') or ''
+            if str(cl).isdigit():
+                total_bytes = int(cl)
         break
 
     if skip_existing:
@@ -216,28 +245,9 @@ def main():
                     up_sess.close()
                     return
 
-    mime = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
-    ses_hdrs = {'X-Upload-Content-Type': mime}
-    if total_bytes > 0:
-        ses_hdrs['X-Upload-Content-Length'] = str(total_bytes)
-    sr = drive_req(
-        'POST',
-        'https://www.googleapis.com/upload/drive/v3/files',
-        params={'uploadType': 'resumable', 'fields': 'id,name,size,mimeType,modifiedTime,md5Checksum,sha256Checksum,parents,webViewLink', 'supportsAllDrives': 'true'},
-        json={'name': filename, 'parents': [folder_id]},
-        headers=ses_hdrs,
-    )
-    sr.raise_for_status()
-    upload_url = sr.headers['location']
-
     gpu_part = None
     gpu_dest = Path(gpu_path_str) if (also_cache_gpu and gpu_path_str and kind != 'llm') else None
     gpu_fp = None
-    if gpu_dest:
-        gpu_dest.parent.mkdir(parents=True, exist_ok=True)
-        gpu_part = gpu_dest.with_name(gpu_dest.name + '.dl.part')
-        gpu_fp = gpu_part.open('wb')
-
     sha = hashlib.sha256()
     offset = 0
     started_at = time.monotonic()
@@ -246,6 +256,7 @@ def main():
     stage = bytearray(chunk_size)
     mv = memoryview(stage)
     filled = 0
+    resp = None
 
     try:
         stream_url = url
@@ -262,9 +273,38 @@ def main():
                 continue
             break
 
+        if resp.status_code in (401, 403) and ('civitai.com' in url.lower() or 'civitai.com' in stream_url.lower()):
+            resp.close()
+            raise RuntimeError('该 Civitai 模型需要登录鉴权（HTTP ' + str(resp.status_code) + '），请展开 Token 栏并填写 Civitai API Token 后重试')
         resp.raise_for_status()
+        html_err = _html_or_login_err(url, stream_url, resp.headers.get('content-type'))
+        if html_err:
+            resp.close()
+            raise RuntimeError(html_err)
         if not total_bytes:
-            total_bytes = int(resp.headers.get('content-length') or 0)
+            cl = resp.headers.get('content-length') or ''
+            if str(cl).isdigit():
+                total_bytes = int(cl)
+
+        mime = mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+        ses_hdrs = {'X-Upload-Content-Type': mime}
+        if total_bytes > 0:
+            ses_hdrs['X-Upload-Content-Length'] = str(total_bytes)
+        sr = drive_req(
+            'POST',
+            'https://www.googleapis.com/upload/drive/v3/files',
+            params={'uploadType': 'resumable', 'fields': 'id,name,size,mimeType,modifiedTime,md5Checksum,sha256Checksum,parents,webViewLink', 'supportsAllDrives': 'true'},
+            json={'name': filename, 'parents': [folder_id]},
+            headers=ses_hdrs,
+        )
+        sr.raise_for_status()
+        upload_url = sr.headers['location']
+
+        if gpu_dest:
+            gpu_dest.parent.mkdir(parents=True, exist_ok=True)
+            gpu_part = gpu_dest.with_name(gpu_dest.name + '.dl.part')
+            gpu_fp = gpu_part.open('wb')
+
         write_status(status='downloading', total_bytes=total_bytes, downloaded_bytes=0)
 
         def put_chunk(length, is_final=False):
@@ -279,7 +319,7 @@ def main():
                 pr = drive_req(
                     'PUT',
                     upload_url,
-                    data=_iter_mv(mv, length) if length else b'',
+                    data=_MvBody(mv, length) if length else b'',
                     headers={'Content-Type': mime, 'Content-Range': cr, 'Content-Length': str(length)},
                 )
                 if pr.status_code in (200, 201):
@@ -502,6 +542,37 @@ def _filename_from_content_disposition(header_val: str | None) -> str:
         val = (m_plain.group(1) or m_plain.group(2) or '').strip('"\'')
         return PurePosixPath(unquote(val)).name
     return ''
+
+
+def _html_or_login_error_message(orig_url: str, final_url: str, content_type: str | None) -> str | None:
+    ct = str(content_type or '').split(';', 1)[0].strip().lower()
+    osp = urlsplit(str(orig_url or ''))
+    fsp = urlsplit(str(final_url or ''))
+    ohost = (osp.hostname or '').lower()
+    fhost = (fsp.hostname or '').lower()
+    fpath = (fsp.path or '').lower()
+    is_html = ct in {'text/html', 'application/xhtml+xml'}
+    is_civitai = ('civitai.com' in ohost) or ('civitai.com' in fhost)
+    is_hf = ohost.endswith(('huggingface.co', 'hf-mirror.com')) or fhost.endswith(('huggingface.co', 'hf-mirror.com'))
+    is_civitai_login = fhost == 'auth.civitai.com' or (fhost.endswith('civitai.com') and '/login' in fpath)
+    is_hf_login = fhost.endswith(('huggingface.co', 'hf-mirror.com')) and '/login' in fpath
+    if is_civitai_login or (is_html and is_civitai):
+        return '该 Civitai 模型需要登录鉴权（上游重定向至登录页），请展开 Token 栏并填写 Civitai API Token 后重试'
+    if is_hf_login or (is_html and is_hf):
+        return '上游返回了 HTML 鉴权或错误页面而非模型文件，请检查链接是否有效或填写 Hugging Face Token 后重试'
+    if is_html:
+        return '上游返回了 HTML 网页而非模型二进制文件，请确认下载链接为真实文件直链'
+    return None
+
+
+class _NonRetryableDownloadError(AdapterError):
+    """Raised when retrying the same upstream URL cannot succeed (e.g. HTML login gate)."""
+
+
+def _reject_html_or_login_response(orig_url: str, final_url: str, content_type: str | None) -> None:
+    msg = _html_or_login_error_message(orig_url, final_url, content_type)
+    if msg:
+        raise _NonRetryableDownloadError(msg)
 
 
 def _upstream_headers(url: str, *, hf_token: str = '', civitai_token: str = '', offset: int = 0) -> dict[str, str]:
@@ -1127,13 +1198,14 @@ class DriveModelDownloader:
                         client, job['url'], method='HEAD', secrets=secrets
                     )
                     if head_resp.status_code == 200:
-                        cl = head_resp.headers.get('content-length')
-                        if cl and cl.isdigit():
-                            total_bytes = int(cl)
-                        if job.get('filename_from_header'):
-                            cd_name = _filename_from_content_disposition(head_resp.headers.get('content-disposition'))
-                            if cd_name:
-                                filename = _validate_filename(cd_name)
+                        if not _html_or_login_error_message(job['url'], str(head_resp.url), head_resp.headers.get('content-type')):
+                            cl = head_resp.headers.get('content-length')
+                            if cl and cl.isdigit():
+                                total_bytes = int(cl)
+                            if job.get('filename_from_header'):
+                                cd_name = _filename_from_content_disposition(head_resp.headers.get('content-disposition'))
+                                if cd_name:
+                                    filename = _validate_filename(cd_name)
                     elif head_resp.status_code in (403, 405, 501):
                         # Signed presigned URLs (e.g. B2/R2) may restrict HEAD; peek with GET Range=0-0
                         _, probe_get = await self._resolve_final_upstream(
@@ -1141,13 +1213,14 @@ class DriveModelDownloader:
                         )
                         try:
                             if probe_get.status_code in (200, 206):
-                                cl = probe_get.headers.get('content-length')
-                                if cl and cl.isdigit() and probe_get.status_code == 200:
-                                    total_bytes = int(cl)
-                                if job.get('filename_from_header'):
-                                    cd_name = _filename_from_content_disposition(probe_get.headers.get('content-disposition'))
-                                    if cd_name:
-                                        filename = _validate_filename(cd_name)
+                                if not _html_or_login_error_message(job['url'], str(probe_get.url), probe_get.headers.get('content-type')):
+                                    cl = probe_get.headers.get('content-length')
+                                    if cl and cl.isdigit() and probe_get.status_code == 200:
+                                        total_bytes = int(cl)
+                                    if job.get('filename_from_header'):
+                                        cd_name = _filename_from_content_disposition(probe_get.headers.get('content-disposition'))
+                                        if cd_name:
+                                            filename = _validate_filename(cd_name)
                         finally:
                             await probe_get.aclose()
                 except httpx.HTTPError:
@@ -1221,11 +1294,19 @@ class DriveModelDownloader:
                             )
                             if resp.status_code not in (200, 206):
                                 code = resp.status_code
+                                final_u = str(resp.url)
                                 await resp.aclose()
+                                if code in (401, 403) and ('civitai.com' in job['url'].lower() or 'civitai.com' in final_u.lower()):
+                                    raise _NonRetryableDownloadError(f'该 Civitai 模型需要登录鉴权（HTTP {code}），请展开 Token 栏并填写 Civitai API Token 后重试')
                                 if code in (429, 500, 502, 503, 504) and attempt < 4:
                                     await asyncio.sleep(2 ** attempt)
                                     continue
-                                raise AdapterError(f'上游模型下载失败（HTTP {code}）')
+                                raise _NonRetryableDownloadError(f'上游模型下载失败（HTTP {code}）')
+
+                            html_err = _html_or_login_error_message(job['url'], str(resp.url), resp.headers.get('content-type'))
+                            if html_err:
+                                await resp.aclose()
+                                raise _NonRetryableDownloadError(html_err)
 
                             if resp.status_code == 200 and uploaded_offset > 0:
                                 # Server ignored Range; restart clean Drive session at 0
@@ -1345,6 +1426,10 @@ class DriveModelDownloader:
                                     raise AdapterError(f'Drive 上传未完成确认（HTTP {pr.status_code}）')
                                 drive_row = pr.json()
                         break
+                    except _NonRetryableDownloadError:
+                        if resp is not None:
+                            await resp.aclose()
+                        raise
                     except (httpx.HTTPError, AdapterError) as exc:
                         if resp is not None:
                             await resp.aclose()

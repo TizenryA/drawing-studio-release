@@ -1,0 +1,343 @@
+{
+  "id": "moss-sft-deband-slg",
+  "name": "MOSS SFT DeBand+ [INT8] · SLG(22,24) · W4A8 CLIP · Small VAE",
+  "mode": "api",
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "moss_image_sft_deband_plus_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "MOSS SFT DeBand+ UNET (INT8)"
+      }
+    },
+    "2": {
+      "class_type": "ModelSamplingAuraFlow",
+      "inputs": {
+        "shift": 3.5,
+        "sampling": "flow",
+        "model": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "AuraFlow Shift"
+      }
+    },
+    "3": {
+      "class_type": "SkipLayerGuidanceDiTSimple",
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "double_layers": "",
+        "single_layers": "22, 24",
+        "start_percent": 0.0,
+        "end_percent": 1.0
+      },
+      "_meta": {
+        "title": "SLG (single_layers 22, 24)"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3.5_9b_w4a8_gptq.safetensors",
+        "type": "moss_image",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3.5-9B CLIP (W4A8 GPTQ)"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "flux2-vae_small.safetensors"
+      },
+      "_meta": {
+        "title": "FLUX.2 Small VAE"
+      }
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "1girl, painterly anime illustration, crisp lighting, clean hands, masterpiece",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "正向提示词"
+      }
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "lowres, blurry, banding, bad anatomy, extra fingers, mutated hands, missing limbs, watermark",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "反向提示词"
+      }
+    },
+    "8": {
+      "class_type": "EmptyFlux2LatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1536,
+        "batch_size": 1
+      },
+      "_meta": {
+        "title": "空 Latent (1024x1536)"
+      }
+    },
+    "9": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 25,
+        "cfg": 3.0,
+        "sampler_name": "er_sde",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "3",
+          0
+        ],
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "8",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "KSampler (er_sde/simple)"
+      }
+    },
+    "10": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "9",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "VAE 解码"
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "MOSS_SFT_DeBand_SLG",
+        "images": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存图像"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": "6.text",
+    "negative_prompt": "7.text",
+    "seed": "9.seed",
+    "steps": "9.steps",
+    "cfg": "9.cfg",
+    "sampler": "9.sampler_name",
+    "scheduler": "9.scheduler",
+    "shift": "2.shift",
+    "width": "8.width",
+    "height": "8.height",
+    "batch_size": "8.batch_size",
+    "model": "1.unet_name",
+    "clip": "4.clip_name",
+    "vae": "5.vae_name"
+  },
+  "model_fields": {
+    "model": "diffusion_models",
+    "clip": "text_encoders",
+    "vae": "vae"
+  },
+  "import_notes": "MOSS SFT DeBand+ 去横纹增强版：配合 SkipLayerGuidanceDiTSimple(single_layers='22, 24')、Qwen3.5-9B W4A8 GPTQ 与 flux2-vae_small；默认 1024x1536、25步 er_sde/simple、CFG 3.0、Shift 3.5。渲染中文文字时请避免在反向提示词中写入 text/words/caption。",
+  "source_workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "moss_image_sft_deband_plus_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "MOSS SFT DeBand+ UNET (INT8)"
+      }
+    },
+    "2": {
+      "class_type": "ModelSamplingAuraFlow",
+      "inputs": {
+        "shift": 3.5,
+        "sampling": "flow",
+        "model": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "AuraFlow Shift"
+      }
+    },
+    "3": {
+      "class_type": "SkipLayerGuidanceDiTSimple",
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "double_layers": "",
+        "single_layers": "22, 24",
+        "start_percent": 0.0,
+        "end_percent": 1.0
+      },
+      "_meta": {
+        "title": "SLG (single_layers 22, 24)"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3.5_9b_w4a8_gptq.safetensors",
+        "type": "moss_image",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3.5-9B CLIP (W4A8 GPTQ)"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "flux2-vae_small.safetensors"
+      },
+      "_meta": {
+        "title": "FLUX.2 Small VAE"
+      }
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "1girl, painterly anime illustration, crisp lighting, clean hands, masterpiece",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "正向提示词"
+      }
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "lowres, blurry, banding, bad anatomy, extra fingers, mutated hands, missing limbs, watermark",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "反向提示词"
+      }
+    },
+    "8": {
+      "class_type": "EmptyFlux2LatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1536,
+        "batch_size": 1
+      },
+      "_meta": {
+        "title": "空 Latent (1024x1536)"
+      }
+    },
+    "9": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 25,
+        "cfg": 3.0,
+        "sampler_name": "er_sde",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "3",
+          0
+        ],
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "8",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "KSampler (er_sde/simple)"
+      }
+    },
+    "10": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "9",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "VAE 解码"
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "MOSS_SFT_DeBand_SLG",
+        "images": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存图像"
+      }
+    }
+  }
+}

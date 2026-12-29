@@ -1,0 +1,513 @@
+{
+  "id": "h3-image-t2i-l4-v2",
+  "name": "H3-Image [L4 W4A8] v2 · LCM + Step-1 EmptyImage + Ostris VAE · 4MP",
+  "mode": "api",
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_image_pruned_w4a8.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "H3-Image UNET"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3-VL 32B CLIP"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "ostris_h3_image_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "H3-Image VAE"
+      }
+    },
+    "12": {
+      "class_type": "EmptyImage",
+      "inputs": {
+        "width": 32,
+        "height": 32,
+        "batch_size": 1,
+        "color": 0
+      },
+      "_meta": {
+        "title": "Step-1 EmptyImage (32x32 黑图)"
+      }
+    },
+    "6": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": [
+          "4",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "prompt": "",
+        "width": 2048,
+        "height": 2048,
+        "images.image_1": [
+          "12",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3-Image 条件 (Step-1 0.0-0.1)"
+      }
+    },
+    "13": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": [
+          "4",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "prompt": "",
+        "width": 2048,
+        "height": 2048
+      },
+      "_meta": {
+        "title": "H3-Image 条件 (主阶段 0.1-1.0)"
+      }
+    },
+    "14": {
+      "class_type": "ConditioningSetTimestepRange",
+      "inputs": {
+        "conditioning": [
+          "6",
+          0
+        ],
+        "start": 0.0,
+        "end": 0.1
+      },
+      "_meta": {
+        "title": "Timestep 0.0-0.1"
+      }
+    },
+    "15": {
+      "class_type": "ConditioningSetTimestepRange",
+      "inputs": {
+        "conditioning": [
+          "13",
+          0
+        ],
+        "start": 0.1,
+        "end": 1.0
+      },
+      "_meta": {
+        "title": "Timestep 0.1-1.0"
+      }
+    },
+    "16": {
+      "class_type": "ConditioningCombine",
+      "inputs": {
+        "conditioning_1": [
+          "14",
+          0
+        ],
+        "conditioning_2": [
+          "15",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "合并 Step-1 引导条件"
+      }
+    },
+    "17": {
+      "class_type": "BasicGuider",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "conditioning": [
+          "16",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "BasicGuider (CFG=1.0)"
+      }
+    },
+    "18": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "lcm"
+      },
+      "_meta": {
+        "title": "LCM 采样器"
+      }
+    },
+    "19": {
+      "class_type": "BasicScheduler",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "scheduler": "simple",
+        "steps": 6,
+        "denoise": 1.0
+      },
+      "_meta": {
+        "title": "Simple 6步调度"
+      }
+    },
+    "20": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 1
+      },
+      "_meta": {
+        "title": "随机噪声"
+      }
+    },
+    "9": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": [
+          "20",
+          0
+        ],
+        "guider": [
+          "17",
+          0
+        ],
+        "sampler": [
+          "18",
+          0
+        ],
+        "sigmas": [
+          "19",
+          0
+        ],
+        "latent_image": [
+          "13",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "SamplerCustomAdvanced"
+      }
+    },
+    "10": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "9",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      },
+      "_meta": {
+        "title": "VAE 分块解码"
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "H3_Image_L4_v2",
+        "images": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存图像"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": [
+      "6.prompt",
+      "13.prompt"
+    ],
+    "width": [
+      "6.width",
+      "13.width"
+    ],
+    "height": [
+      "6.height",
+      "13.height"
+    ],
+    "seed": "20.noise_seed",
+    "steps": "19.steps",
+    "sampler": "18.sampler_name",
+    "scheduler": "19.scheduler",
+    "denoise": "19.denoise",
+    "model": "1.unet_name",
+    "clip": "4.clip_name",
+    "vae": "5.vae_name"
+  },
+  "model_fields": {
+    "model": "diffusion_models",
+    "clip": "text_encoders",
+    "vae": "vae"
+  },
+  "import_notes": "H3-Image L4 升级版：pruned_w4a8 (12.5GB) + Heretic NVFP4 CLIP + ostris_h3_image_vae_fp16，采用 Step-1 EmptyImage(32x32) 时序拼接 + 原生 lcm 采样器 + VAEDecodeTiled，显著提升清晰度并消除色偏与显存溢出。",
+  "source_workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_image_pruned_w4a8.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "H3-Image UNET"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3-VL 32B CLIP"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "ostris_h3_image_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "H3-Image VAE"
+      }
+    },
+    "12": {
+      "class_type": "EmptyImage",
+      "inputs": {
+        "width": 32,
+        "height": 32,
+        "batch_size": 1,
+        "color": 0
+      },
+      "_meta": {
+        "title": "Step-1 EmptyImage (32x32 黑图)"
+      }
+    },
+    "6": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": [
+          "4",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "prompt": "",
+        "width": 2048,
+        "height": 2048,
+        "images.image_1": [
+          "12",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3-Image 条件 (Step-1 0.0-0.1)"
+      }
+    },
+    "13": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": [
+          "4",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "prompt": "",
+        "width": 2048,
+        "height": 2048
+      },
+      "_meta": {
+        "title": "H3-Image 条件 (主阶段 0.1-1.0)"
+      }
+    },
+    "14": {
+      "class_type": "ConditioningSetTimestepRange",
+      "inputs": {
+        "conditioning": [
+          "6",
+          0
+        ],
+        "start": 0.0,
+        "end": 0.1
+      },
+      "_meta": {
+        "title": "Timestep 0.0-0.1"
+      }
+    },
+    "15": {
+      "class_type": "ConditioningSetTimestepRange",
+      "inputs": {
+        "conditioning": [
+          "13",
+          0
+        ],
+        "start": 0.1,
+        "end": 1.0
+      },
+      "_meta": {
+        "title": "Timestep 0.1-1.0"
+      }
+    },
+    "16": {
+      "class_type": "ConditioningCombine",
+      "inputs": {
+        "conditioning_1": [
+          "14",
+          0
+        ],
+        "conditioning_2": [
+          "15",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "合并 Step-1 引导条件"
+      }
+    },
+    "17": {
+      "class_type": "BasicGuider",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "conditioning": [
+          "16",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "BasicGuider (CFG=1.0)"
+      }
+    },
+    "18": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "lcm"
+      },
+      "_meta": {
+        "title": "LCM 采样器"
+      }
+    },
+    "19": {
+      "class_type": "BasicScheduler",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "scheduler": "simple",
+        "steps": 6,
+        "denoise": 1.0
+      },
+      "_meta": {
+        "title": "Simple 6步调度"
+      }
+    },
+    "20": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 1
+      },
+      "_meta": {
+        "title": "随机噪声"
+      }
+    },
+    "9": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": [
+          "20",
+          0
+        ],
+        "guider": [
+          "17",
+          0
+        ],
+        "sampler": [
+          "18",
+          0
+        ],
+        "sigmas": [
+          "19",
+          0
+        ],
+        "latent_image": [
+          "13",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "SamplerCustomAdvanced"
+      }
+    },
+    "10": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "9",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      },
+      "_meta": {
+        "title": "VAE 分块解码"
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "H3_Image_L4_v2",
+        "images": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存图像"
+      }
+    }
+  }
+}

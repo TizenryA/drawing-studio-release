@@ -1,0 +1,647 @@
+{
+  "id": "h3-fl2va-continue-antiburn-v2",
+  "name": "H3 [INT8] 长片尾段续写 v2 · Anti-Burn@0.5 · Sol VAE · 5帧惯性",
+  "mode": "img2img",
+  "workflow": {
+    "1": {
+      "class_type": "LoadVideo",
+      "inputs": {
+        "file": "source_clip.mp4"
+      },
+      "_meta": {
+        "title": "上一段视频"
+      }
+    },
+    "2": {
+      "class_type": "GetVideoComponents",
+      "inputs": {
+        "video": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "分离画面/音频/帧率"
+      }
+    },
+    "3": {
+      "class_type": "ImageFromBatch",
+      "inputs": {
+        "image": [
+          "2",
+          0
+        ],
+        "batch_index": -5,
+        "length": 5
+      },
+      "_meta": {
+        "title": "截取尾段 5 帧"
+      }
+    },
+    "4": {
+      "class_type": "TrimAudioDuration",
+      "inputs": {
+        "audio": [
+          "2",
+          1
+        ],
+        "start_index": -0.2083,
+        "duration": 0.2083
+      },
+      "_meta": {
+        "title": "截取尾段 0.2083s 音频"
+      }
+    },
+    "10": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "H3 FL2VA Pruned INT8"
+      }
+    },
+    "11": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "model": [
+          "10",
+          0
+        ],
+        "lora_name": "h3_antiburn_universal_v1.safetensors",
+        "strength_model": 0.5
+      },
+      "_meta": {
+        "title": "H3 Anti-Burn Universal v1"
+      }
+    },
+    "12": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3-VL 32B AWQ"
+      }
+    },
+    "13": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_sol_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Sol VAE (FP16)"
+      }
+    },
+    "14": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Audio VAE (FP32)"
+      }
+    },
+    "15": {
+      "class_type": "MiniMaxH3SigmaShift",
+      "inputs": {
+        "model": [
+          "11",
+          0
+        ],
+        "shift_video": 5.0,
+        "shift_audio": 3.0
+      },
+      "_meta": {
+        "title": "SigmaShift (5/3)"
+      }
+    },
+    "20": {
+      "class_type": "MiniMaxH3ImageToVideo",
+      "inputs": {
+        "clip": [
+          "12",
+          0
+        ],
+        "vae": [
+          "13",
+          0
+        ],
+        "prompt": "visual_action:\nOne continuous unbroken single-take continuation with no cuts. Maintain the exact character, lighting, momentum, and camera trajectory from the opening frames while smoothly continuing the action.\n\nsound_effects:\nSeamless continuation of ambient sound, no abrupt change.\n\nnon_diegetic_music: N/A",
+        "width": 768,
+        "height": 1344,
+        "length": 124
+      },
+      "_meta": {
+        "title": "尾段续写条件"
+      }
+    },
+    "30": {
+      "class_type": "MiniMaxH3AddGuide",
+      "inputs": {
+        "positive": [
+          "20",
+          0
+        ],
+        "vae": [
+          "13",
+          0
+        ],
+        "latent": [
+          "20",
+          1
+        ],
+        "image": [
+          "3",
+          0
+        ],
+        "frame_idx": 0,
+        "audio": [
+          "4",
+          0
+        ],
+        "audio_vae": [
+          "14",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "尾段 5 帧+音频惯性锚定"
+      }
+    },
+    "21": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "res_multistep"
+      },
+      "_meta": {
+        "title": "res_multistep 采样器"
+      }
+    },
+    "22": {
+      "class_type": "BasicScheduler",
+      "inputs": {
+        "model": [
+          "15",
+          0
+        ],
+        "scheduler": "simple",
+        "steps": 20,
+        "denoise": 1.0
+      },
+      "_meta": {
+        "title": "simple 20步调度"
+      }
+    },
+    "23": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 1
+      },
+      "_meta": {
+        "title": "随机噪声"
+      }
+    },
+    "24": {
+      "class_type": "BasicGuider",
+      "inputs": {
+        "model": [
+          "15",
+          0
+        ],
+        "conditioning": [
+          "30",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "BasicGuider"
+      }
+    },
+    "25": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": [
+          "23",
+          0
+        ],
+        "guider": [
+          "24",
+          0
+        ],
+        "sampler": [
+          "21",
+          0
+        ],
+        "sigmas": [
+          "22",
+          0
+        ],
+        "latent_image": [
+          "20",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "SamplerCustomAdvanced"
+      }
+    },
+    "26": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "25",
+          0
+        ],
+        "vae": [
+          "13",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "视频解码"
+      }
+    },
+    "27": {
+      "class_type": "VAEDecodeAudio",
+      "inputs": {
+        "samples": [
+          "25",
+          0
+        ],
+        "vae": [
+          "14",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "音频解码"
+      }
+    },
+    "28": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "26",
+          0
+        ],
+        "fps": 24.0,
+        "audio": [
+          "27",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "合成音视频"
+      }
+    },
+    "29": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "28",
+          0
+        ],
+        "filename_prefix": "video/H3_Continue_AntiBurn_v2",
+        "format": "auto",
+        "format.codec": "auto"
+      },
+      "_meta": {
+        "title": "保存续写视频"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": "20.prompt",
+    "width": "20.width",
+    "height": "20.height",
+    "length": "20.length",
+    "seed": "23.noise_seed",
+    "steps": "22.steps",
+    "sampler": "21.sampler_name",
+    "scheduler": "22.scheduler",
+    "source_video": "1.file",
+    "model": "10.unet_name",
+    "video_vae": "13.vae_name"
+  },
+  "model_fields": {
+    "model": "diffusion_models",
+    "video_vae": "vae"
+  },
+  "import_notes": "长视频多段续写防过曝/防烧屏升级版：叠加 h3_antiburn_universal_v1 @0.5 抑制色彩 drift 与烧伤 + 官方 Sol VAE FP16 + 5 帧视频与 0.2083s 音频惯性锚定 + non_diegetic_music: N/A。",
+  "source_workflow": {
+    "1": {
+      "class_type": "LoadVideo",
+      "inputs": {
+        "file": "source_clip.mp4"
+      },
+      "_meta": {
+        "title": "上一段视频"
+      }
+    },
+    "2": {
+      "class_type": "GetVideoComponents",
+      "inputs": {
+        "video": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "分离画面/音频/帧率"
+      }
+    },
+    "3": {
+      "class_type": "ImageFromBatch",
+      "inputs": {
+        "image": [
+          "2",
+          0
+        ],
+        "batch_index": -5,
+        "length": 5
+      },
+      "_meta": {
+        "title": "截取尾段 5 帧"
+      }
+    },
+    "4": {
+      "class_type": "TrimAudioDuration",
+      "inputs": {
+        "audio": [
+          "2",
+          1
+        ],
+        "start_index": -0.2083,
+        "duration": 0.2083
+      },
+      "_meta": {
+        "title": "截取尾段 0.2083s 音频"
+      }
+    },
+    "10": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "H3 FL2VA Pruned INT8"
+      }
+    },
+    "11": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "model": [
+          "10",
+          0
+        ],
+        "lora_name": "h3_antiburn_universal_v1.safetensors",
+        "strength_model": 0.5
+      },
+      "_meta": {
+        "title": "H3 Anti-Burn Universal v1"
+      }
+    },
+    "12": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3-VL 32B AWQ"
+      }
+    },
+    "13": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_sol_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Sol VAE (FP16)"
+      }
+    },
+    "14": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Audio VAE (FP32)"
+      }
+    },
+    "15": {
+      "class_type": "MiniMaxH3SigmaShift",
+      "inputs": {
+        "model": [
+          "11",
+          0
+        ],
+        "shift_video": 5.0,
+        "shift_audio": 3.0
+      },
+      "_meta": {
+        "title": "SigmaShift (5/3)"
+      }
+    },
+    "20": {
+      "class_type": "MiniMaxH3ImageToVideo",
+      "inputs": {
+        "clip": [
+          "12",
+          0
+        ],
+        "vae": [
+          "13",
+          0
+        ],
+        "prompt": "visual_action:\nOne continuous unbroken single-take continuation with no cuts. Maintain the exact character, lighting, momentum, and camera trajectory from the opening frames while smoothly continuing the action.\n\nsound_effects:\nSeamless continuation of ambient sound, no abrupt change.\n\nnon_diegetic_music: N/A",
+        "width": 768,
+        "height": 1344,
+        "length": 124
+      },
+      "_meta": {
+        "title": "尾段续写条件"
+      }
+    },
+    "30": {
+      "class_type": "MiniMaxH3AddGuide",
+      "inputs": {
+        "positive": [
+          "20",
+          0
+        ],
+        "vae": [
+          "13",
+          0
+        ],
+        "latent": [
+          "20",
+          1
+        ],
+        "image": [
+          "3",
+          0
+        ],
+        "frame_idx": 0,
+        "audio": [
+          "4",
+          0
+        ],
+        "audio_vae": [
+          "14",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "尾段 5 帧+音频惯性锚定"
+      }
+    },
+    "21": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "res_multistep"
+      },
+      "_meta": {
+        "title": "res_multistep 采样器"
+      }
+    },
+    "22": {
+      "class_type": "BasicScheduler",
+      "inputs": {
+        "model": [
+          "15",
+          0
+        ],
+        "scheduler": "simple",
+        "steps": 20,
+        "denoise": 1.0
+      },
+      "_meta": {
+        "title": "simple 20步调度"
+      }
+    },
+    "23": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 1
+      },
+      "_meta": {
+        "title": "随机噪声"
+      }
+    },
+    "24": {
+      "class_type": "BasicGuider",
+      "inputs": {
+        "model": [
+          "15",
+          0
+        ],
+        "conditioning": [
+          "30",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "BasicGuider"
+      }
+    },
+    "25": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": [
+          "23",
+          0
+        ],
+        "guider": [
+          "24",
+          0
+        ],
+        "sampler": [
+          "21",
+          0
+        ],
+        "sigmas": [
+          "22",
+          0
+        ],
+        "latent_image": [
+          "20",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "SamplerCustomAdvanced"
+      }
+    },
+    "26": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "25",
+          0
+        ],
+        "vae": [
+          "13",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "视频解码"
+      }
+    },
+    "27": {
+      "class_type": "VAEDecodeAudio",
+      "inputs": {
+        "samples": [
+          "25",
+          0
+        ],
+        "vae": [
+          "14",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "音频解码"
+      }
+    },
+    "28": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "26",
+          0
+        ],
+        "fps": 24.0,
+        "audio": [
+          "27",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "合成音视频"
+      }
+    },
+    "29": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "28",
+          0
+        ],
+        "filename_prefix": "video/H3_Continue_AntiBurn_v2",
+        "format": "auto",
+        "format.codec": "auto"
+      },
+      "_meta": {
+        "title": "保存续写视频"
+      }
+    }
+  }
+}

@@ -224,6 +224,13 @@ def _alive(pid: int) -> bool:
     return True
 
 
+def _signal_group_or_pid(pid: int, sig):
+    if hasattr(os, 'killpg'):
+        os.killpg(pid, sig)
+    else:
+        os.kill(pid, sig)
+
+
 def _kill_pid(pid: int):
     if not pid or not _alive(pid):
         return
@@ -233,13 +240,13 @@ def _kill_pid(pid: int):
         return
     if b'llama-server' not in cmd and b'ninfer-serve' not in cmd:
         raise RuntimeError('LLM 服务 PID 身份不符，拒绝终止未知进程')
-    os.killpg(pid, signal.SIGTERM)
+    _signal_group_or_pid(pid, signal.SIGTERM)
     for _ in range(40):
         if not _alive(pid):
             return
         time.sleep(0.25)
     if _alive(pid):
-        os.killpg(pid, signal.SIGKILL)
+        _signal_group_or_pid(pid, signal.SIGKILL)
 
 
 def _kill_frpc_pid(pid: int):
@@ -252,13 +259,13 @@ def _kill_frpc_pid(pid: int):
     if b'frpc' not in cmd:
         return
     try:
-        os.killpg(pid, signal.SIGTERM)
+        _signal_group_or_pid(pid, signal.SIGTERM)
         for _ in range(20):
             if not _alive(pid):
                 return
             time.sleep(0.1)
         if _alive(pid):
-            os.killpg(pid, signal.SIGKILL)
+            _signal_group_or_pid(pid, signal.SIGKILL)
     except OSError:
         pass
 

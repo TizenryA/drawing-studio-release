@@ -1,0 +1,393 @@
+{
+  "id": "moss-sft-deband-spectrum",
+  "name": "MOSS SFT DeBand+ [INT8] · Spectrum 极速加速(2-2.5x) · SLG(22,24)",
+  "mode": "api",
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "moss_image_sft_deband_plus_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "MOSS SFT DeBand+ UNET (INT8)"
+      }
+    },
+    "2": {
+      "class_type": "ModelSamplingAuraFlow",
+      "inputs": {
+        "shift": 3.5,
+        "sampling": "flow",
+        "model": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "AuraFlow Shift"
+      }
+    },
+    "3": {
+      "class_type": "SkipLayerGuidanceDiTSimple",
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "double_layers": "",
+        "single_layers": "22, 24",
+        "start_percent": 0.0,
+        "end_percent": 1.0
+      },
+      "_meta": {
+        "title": "SLG (single_layers 22, 24)"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3.5_9b_w4a8_gptq.safetensors",
+        "type": "moss_image",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3.5-9B CLIP (W4A8 GPTQ)"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "flux2-vae_small.safetensors"
+      },
+      "_meta": {
+        "title": "FLUX.2 Small VAE"
+      }
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "1girl, painterly anime illustration, crisp lighting, clean hands, masterpiece",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "正向提示词"
+      }
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "lowres, blurry, banding, bad anatomy, extra fingers, mutated hands, missing limbs, watermark",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "反向提示词"
+      }
+    },
+    "8": {
+      "class_type": "EmptyFlux2LatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1536,
+        "batch_size": 1
+      },
+      "_meta": {
+        "title": "空 Latent (1024x1536)"
+      }
+    },
+    "9": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 25,
+        "cfg": 3.0,
+        "sampler_name": "er_sde",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "12",
+          0
+        ],
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "8",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "KSampler (er_sde/simple)"
+      }
+    },
+    "10": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "9",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "VAE 解码"
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "MOSS_SFT_DeBand_Spectrum",
+        "images": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存图像"
+      }
+    },
+    "12": {
+      "class_type": "SpectrumMOSSImageManual",
+      "inputs": {
+        "model": [
+          "3",
+          0
+        ],
+        "warmup_steps": 8,
+        "tail_actual_steps": 1,
+        "window_size": 2.0,
+        "flex_window": 0.75,
+        "max_consecutive_forecasts": 1,
+        "history_points": 8,
+        "chebyshev_degree": 4,
+        "ridge_lambda": 0.1,
+        "blend_weight": 0.5,
+        "cache_device": "main_device",
+        "force_actual_on_control": true,
+        "debug": false,
+        "warn_unverified_sampler": true
+      },
+      "_meta": {
+        "title": "Spectrum MOSS (Manual, H1 安全档)"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": "6.text",
+    "negative_prompt": "7.text",
+    "seed": "9.seed",
+    "steps": "9.steps",
+    "cfg": "9.cfg",
+    "sampler": "9.sampler_name",
+    "scheduler": "9.scheduler",
+    "shift": "2.shift",
+    "width": "8.width",
+    "height": "8.height",
+    "batch_size": "8.batch_size",
+    "model": "1.unet_name",
+    "clip": "4.clip_name",
+    "vae": "5.vae_name"
+  },
+  "model_fields": {
+    "model": "diffusion_models",
+    "clip": "text_encoders",
+    "vae": "vae"
+  },
+  "import_notes": "MOSS SFT DeBand+ 叠加 SpectrumMOSSImageManual（max_consecutive_forecasts=1，原生兼容 ER-SDE 与中文 JSON 坐标排版，约 2~2.5 倍提速）。依赖 ComfyUI-Spectrum-MOSS。",
+  "source_workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "moss_image_sft_deband_plus_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "MOSS SFT DeBand+ UNET (INT8)"
+      }
+    },
+    "2": {
+      "class_type": "ModelSamplingAuraFlow",
+      "inputs": {
+        "shift": 3.5,
+        "sampling": "flow",
+        "model": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "AuraFlow Shift"
+      }
+    },
+    "3": {
+      "class_type": "SkipLayerGuidanceDiTSimple",
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "double_layers": "",
+        "single_layers": "22, 24",
+        "start_percent": 0.0,
+        "end_percent": 1.0
+      },
+      "_meta": {
+        "title": "SLG (single_layers 22, 24)"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3.5_9b_w4a8_gptq.safetensors",
+        "type": "moss_image",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3.5-9B CLIP (W4A8 GPTQ)"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "flux2-vae_small.safetensors"
+      },
+      "_meta": {
+        "title": "FLUX.2 Small VAE"
+      }
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "1girl, painterly anime illustration, crisp lighting, clean hands, masterpiece",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "正向提示词"
+      }
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "lowres, blurry, banding, bad anatomy, extra fingers, mutated hands, missing limbs, watermark",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "反向提示词"
+      }
+    },
+    "8": {
+      "class_type": "EmptyFlux2LatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1536,
+        "batch_size": 1
+      },
+      "_meta": {
+        "title": "空 Latent (1024x1536)"
+      }
+    },
+    "9": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 25,
+        "cfg": 3.0,
+        "sampler_name": "er_sde",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "12",
+          0
+        ],
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "8",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "KSampler (er_sde/simple)"
+      }
+    },
+    "10": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "9",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "VAE 解码"
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "MOSS_SFT_DeBand_Spectrum",
+        "images": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存图像"
+      }
+    },
+    "12": {
+      "class_type": "SpectrumMOSSImageManual",
+      "inputs": {
+        "model": [
+          "3",
+          0
+        ],
+        "warmup_steps": 8,
+        "tail_actual_steps": 1,
+        "window_size": 2.0,
+        "flex_window": 0.75,
+        "max_consecutive_forecasts": 1,
+        "history_points": 8,
+        "chebyshev_degree": 4,
+        "ridge_lambda": 0.1,
+        "blend_weight": 0.5,
+        "cache_device": "main_device",
+        "force_actual_on_control": true,
+        "debug": false,
+        "warn_unverified_sampler": true
+      },
+      "_meta": {
+        "title": "Spectrum MOSS (Manual, H1 安全档)"
+      }
+    }
+  }
+}

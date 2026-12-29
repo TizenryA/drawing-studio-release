@@ -21,7 +21,7 @@
   <img src="docs/screenshots/hero-draw-dark.webp" alt="Drawing Studio 绘图工作台（深色桌面版）" width="100%" />
 </a>
 
-> **[体验在线交互前端 Demo（GitHub Pages）](https://tizenrya.github.io/drawing-studio-release/)** — 纯浏览器本地模拟，**零算力消耗**，开箱体验 **6 大工作台**、**39 个工作流**、**MOSS 可视化坐标排版器**、**一键下模目录**与 **LLM Studio**。
+> **[体验在线交互前端 Demo（GitHub Pages）](https://tizenrya.github.io/drawing-studio-release/)** — 纯浏览器本地模拟，**零算力消耗**，开箱体验 **6 大工作台**、**58 个工作流**、**MOSS 可视化坐标排版器**、**92 模型一键直下目录**与 **LLM Studio**。
 
 </div>
 
@@ -46,9 +46,9 @@
 | :--- | :--- |
 | **🎨 绘图 (`Draw`)** | SDXL / MOSS Base & SFT / Krea2 / Anima / Illustrious、MiniMax H3 双路线视频、SeedVR2 单图/视频精修、MOSS 可视化 JSON 坐标排版、混排分镜批量解析、涂鸦蒙版编辑器、多 LoRA 独立调节。 |
 | **⏳ 任务 (`Tasks`)** | 提交即冻结计算图快照，支持服务端分页历史、失败/取消保留 `.part` 续传进度条、多维度耗时长统计与 SSE 实时推送。 |
-| **📦 模型 (`Models`)** | 自动扫描 Google Drive 14 类目录，内置**一键下模直达 Google Drive**（HuggingFace / `hf-mirror` / Civitai / URL 直传，支持 `8 MiB` 有界流式上传或 Colab 机房带宽直传）。 |
+| **📦 模型 (`Models`)** | 自动扫描 Google Drive 14 类目录，内置 **92 款公开模型一键直达 Google Drive**（HuggingFace / `hf-mirror` / Civitai / URL 直传，支持 `8 MiB` 有界流式上传或 Colab 机房带宽直传，含登录页 HTML 拦截与 Civitai Token 提示）。 |
 | **🖼️ 图库 (`Gallery`)** | 三层分级加载（`512×768` 列表缩略图 → `1600px` 预览 512 MB LRU → 无损原片 256 MB LRU & HTTP 206 视频流）、项目文件夹归档、一键复用参数/续写/抽首尾帧/打包 ZIP。 |
-| **🖥️ 机器与额度 (`Machine`)** | 多 Colab 账号槽位热切换、原生排队抢卡防降级、`High-RAM` 切换、ComfyUI 双端口 `8188/8189` 并发与 CU 消耗账本。 |
+| **🖥️ 机器与额度 (`Machine`)** | 多 Colab 账号槽位热切换、原生排队抢卡防降级、`High-RAM` 切换、**绘画 ↔ LLM 同卡一键互切（不退卡保留实例）**、ComfyUI 双端口 `8188/8189` 并发与 CU 消耗账本。 |
 | **🧠 大模型 (`LLM Studio`)** | NInfer（Qwen4 35B-A3B L4 256K / G4 512K 满血）+ llama.cpp（Essay Humanizer v2.0 论文去 AI 味 / Qwen3.8 GGUF），OpenAI Chat / Completions / Embeddings / Responses API，Keep-Alive WS 代理池、长 Prefill SSE 心跳与可选 FRP 直连。 |
 
 ---
@@ -128,13 +128,13 @@
 
 | 运行环境 | 推荐方式 | 说明 |
 | :--- | :--- | :--- |
-| **Android 手机** | 下载 Release `drawing-studio-*-android.apk` | 一体化内置 Python 3.12 + FastAPI + React + `39` 工作流，开箱免配环境 |
+| **Android 手机** | 下载 Release `drawing-studio-*-android.apk` | 一体化内置 Python 3.12 + FastAPI + React + `58` 工作流，开箱免配环境 |
 | **Windows 10/11** | 双击 [ops/start-windows.bat](./ops/start-windows.bat) | 自动建 `.venv`、装依赖、合并 `NO_PROXY` 前台托管 `uvicorn` 与自动弹窗 |
 | **macOS** | 双击 [ops/start-macos.command](./ops/start-macos.command) | 自动检测 Python 3.10+、装依赖、拉起浏览器控制台 |
 | **Linux / VPS** | `docker compose up -d --build` | 单容器常驻，默认监听 `127.0.0.1:8790`，配合 Caddy/Nginx HTTPS 反代 |
 | **Android Termux** | 一行脚本 [ops/termux-oneclick.sh](./ops/termux-oneclick.sh) | 支持 `--lan` 局域网与 Termux:Widget 桌面图标，详见 [ops/README-TERMUX.md](./ops/README-TERMUX.md) |
 
-> **自动内置工作流**：自 `v1.0.49+` 起，后端启动时自动将仓库预置的 **31 个公开工作流 JSON + 8 个代码原生工作流（共 39 个）** 增量同步至 `data/workflows/`，**不再需要手动执行导入脚本**。
+> **自动内置工作流**：自 `v1.0.49+` 起，后端启动时自动将仓库预置的 **50 个公开工作流 JSON + 8 个代码原生工作流（共 58 个）** 增量同步至 `data/workflows/`，**不再需要手动执行导入脚本**（全部 50 个预置工作流依赖模型均已在下载目录 100% 收录）。
 
 ### Docker VPS 启动示例
 
@@ -288,15 +288,16 @@ curl -sS -X POST "$DRAWING_URL/api/tasks" \
 ## 进阶参考与技术细节
 
 <details>
-<summary>📦 预置 39 个工作流清单（8 个代码原生 + 31 个开源工作流）</summary>
+<summary>📦 预置 58 个工作流清单（8 个代码原生 + 50 个开源工作流）</summary>
 
 | 类别 | 数量 | 工作流 ID | 说明 |
 | :--- | :---: | :--- | :--- |
 | **代码内置基础工作流** | 8 | `sdxl-txt2img` / `sdxl-img2img` / `sdxl-inpaint` / `sdxl-hires` / `esrgan` / `seedvr2` / `video-seedvr2` / `supir` | 自动识别 SDXL Checkpoint 与 MOSS UNET；支持 ESRGAN 与 SeedVR2 单图/视频精修 |
-| **MOSS Image & 双采** | 3 | `moss-base` / `moss-sft` / `krea2-moss-dual` | MOSS Base (BF16)、MOSS SFT (INT8)、Krea2 Turbo + MOSS 双采 |
-| **MOSS Civitai 风格** | 6 | `moss-civitai-3415950` / `3426609` / `3430983` / `3433283` / `3436193` / `3441491` | Oblivion CGI、3D Character Render、2.5D/3D、Blender 3D V2 等公开风格 |
+| **MOSS Image / DeBand / Edit** | 7 | `moss-base` / `moss-sft` / `krea2-moss-dual` / `moss-sft-deband-*` (3) / `moss-image-edit-hq-armv5` | MOSS Base/SFT、DeBand+ SLG/Spectrum/Steppe 4K、armV5 图像编辑与双采 |
+| **MOSS Civitai 风格** | 6 | `moss-civitai-3415950` / `3426609` / `3430983` / `3433283` / `3436193` / `3441491` | Oblivion CGI、3D Character Render、2.5D/3D、Blender 3D V2（部分需填 Civitai Token） |
+| **H3-Image & P-Image-OSS** | 7 | `h3-image-t2i-*` (3) / `h3-image-edit-v2` / `h3-image-upscale-16mp` / `h3-image-to-hyperflow-g4-v2` / `p-image-oss-edit-l4` | L4/G4 4K-16MP 生图编辑、HyperFlow 图转视频与二次元保画风编辑 |
 | **Anima / Illustrious** | 6 | `anima-base` / `pack-anima-seedvr2` / `pack-illustrious-seedvr2` / `hsr-style-1852115` / `3066017` / `3069004` | 纯净 `anima-base` 基础 preset 与串联 SeedVR2 精修画风 |
-| **MiniMax H3 视频全套** | 16 | `h3-fl2va-keyframes-*` (4) / `h3-fl2va-continue-*` (4) / `h3-studio-*-mystic-v5*` (6) / `h3-full-mystic-v5-*` (2) | 路线 A 关键帧、路线 B 尾段续写、Ref2V；提供 BF16/INT8 与 8 步 Turbo/20 步高画质 |
+| **MiniMax H3 视频与次世代超分** | 24 | `h3-fl2va-*` (11) / `h3-ref2va-fusion-sol-v2` / `h3-studio-*` (7) / `h3-full-mystic-v5-*` (2) / `upscale-*` (4) | 关键帧、尾段续写、Anti-Burn/SOL v2、KandinskySR 2.0、RelayVSR 4x、Steppe 2x、SyncTile 4K |
 
 </details>
 

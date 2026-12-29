@@ -1,0 +1,665 @@
+{
+  "id": "h3-image-to-hyperflow-g4-v2",
+  "name": "H3 [G4 96G] 一条龙 v2 · 2688x1536 等比直连 HyperFlow + Sol VAE",
+  "mode": "api",
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_image_pruned_w4a8.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "H3-Image Pruned W4A8"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3-VL 32B Heretic INT8"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "ostris_h3_image_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "Ostris H3-Image VAE (FP16)"
+      }
+    },
+    "6": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": [
+          "4",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "prompt": "",
+        "width": 2688,
+        "height": 1536
+      },
+      "_meta": {
+        "title": "H3-Image 首帧条件 (2688x1536)"
+      }
+    },
+    "7": {
+      "class_type": "ConditioningZeroOut",
+      "inputs": {
+        "conditioning": [
+          "6",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "零化负向条件"
+      }
+    },
+    "8": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 6,
+        "cfg": 1.0,
+        "sampler_name": "lcm",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "1",
+          0
+        ],
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "6",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "H3-Image 采样 (lcm/simple 6步)"
+      }
+    },
+    "9": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "8",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      },
+      "_meta": {
+        "title": "VAE 分块解码首帧"
+      }
+    },
+    "19": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "H3_Image_4MP_v2",
+        "images": [
+          "9",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存 4MP 首帧"
+      }
+    },
+    "10": {
+      "class_type": "HyperFlowLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_fl2va_hyperflow_flash_14b-int8_convrot.safetensors",
+        "weights_in": "auto"
+      },
+      "_meta": {
+        "title": "HyperFlow Flash 14B INT8"
+      }
+    },
+    "13": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_sol_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Sol VAE (FP16)"
+      }
+    },
+    "14": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Audio VAE (FP32)"
+      }
+    },
+    "20": {
+      "class_type": "MiniMaxH3ImageToVideo",
+      "inputs": {
+        "clip": [
+          "4",
+          0
+        ],
+        "vae": [
+          "13",
+          0
+        ],
+        "prompt": "visual_action:\nSmooth natural camera motion bringing the opening frame to life.\n\nsound_effects:\nRich ambient atmosphere matching the scene.\n\nnon_diegetic_music: N/A",
+        "width": 1344,
+        "height": 768,
+        "length": 124,
+        "first_frame": [
+          "9",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "HyperFlow 14B 视频条件 (1344x768)"
+      }
+    },
+    "22": {
+      "class_type": "HyperFlowSigmas",
+      "inputs": {
+        "model": [
+          "10",
+          0
+        ],
+        "steps": 6
+      },
+      "_meta": {
+        "title": "HyperFlow 6步 Sigma"
+      }
+    },
+    "21": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "euler"
+      },
+      "_meta": {
+        "title": "euler 采样器"
+      }
+    },
+    "23": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 1
+      },
+      "_meta": {
+        "title": "随机噪声"
+      }
+    },
+    "24": {
+      "class_type": "BasicGuider",
+      "inputs": {
+        "model": [
+          "10",
+          0
+        ],
+        "conditioning": [
+          "20",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "BasicGuider"
+      }
+    },
+    "25": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": [
+          "23",
+          0
+        ],
+        "guider": [
+          "24",
+          0
+        ],
+        "sampler": [
+          "21",
+          0
+        ],
+        "sigmas": [
+          "22",
+          0
+        ],
+        "latent_image": [
+          "20",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "SamplerCustomAdvanced"
+      }
+    },
+    "26": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "25",
+          0
+        ],
+        "vae": [
+          "13",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "视频解码"
+      }
+    },
+    "27": {
+      "class_type": "VAEDecodeAudio",
+      "inputs": {
+        "samples": [
+          "25",
+          0
+        ],
+        "vae": [
+          "14",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "音频解码"
+      }
+    },
+    "28": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "26",
+          0
+        ],
+        "fps": 24.0,
+        "audio": [
+          "27",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "合成音视频"
+      }
+    },
+    "29": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "28",
+          0
+        ],
+        "filename_prefix": "video/H3_4MP_HyperFlow_v2",
+        "format": "auto",
+        "format.codec": "auto"
+      },
+      "_meta": {
+        "title": "保存视频"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": [
+      "6.prompt",
+      "20.prompt"
+    ],
+    "image_prompt": "6.prompt",
+    "video_prompt": "20.prompt",
+    "image_width": "6.width",
+    "image_height": "6.height",
+    "width": "20.width",
+    "height": "20.height",
+    "length": "20.length",
+    "seed": [
+      "8.seed",
+      "23.noise_seed"
+    ],
+    "steps": "22.steps",
+    "sampler": "21.sampler_name",
+    "model": "10.unet_name",
+    "video_vae": "13.vae_name"
+  },
+  "model_fields": {
+    "model": "diffusion_models",
+    "video_vae": "vae"
+  },
+  "import_notes": "修复旧版 2752x1536 与 1344x768 宽高比不一致导致拉伸裁剪的问题，改为精确 2× 等比 2688x1536 → 1344x768；首帧换用 lcm + ostris_h3_image_vae_fp16 + VAEDecodeTiled，视频换用 Sol VAE FP16 与 3 段无BGM模板。",
+  "source_workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_image_pruned_w4a8.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "H3-Image Pruned W4A8"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3-VL 32B Heretic INT8"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "ostris_h3_image_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "Ostris H3-Image VAE (FP16)"
+      }
+    },
+    "6": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": [
+          "4",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "prompt": "",
+        "width": 2688,
+        "height": 1536
+      },
+      "_meta": {
+        "title": "H3-Image 首帧条件 (2688x1536)"
+      }
+    },
+    "7": {
+      "class_type": "ConditioningZeroOut",
+      "inputs": {
+        "conditioning": [
+          "6",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "零化负向条件"
+      }
+    },
+    "8": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 6,
+        "cfg": 1.0,
+        "sampler_name": "lcm",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "1",
+          0
+        ],
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "6",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "H3-Image 采样 (lcm/simple 6步)"
+      }
+    },
+    "9": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "8",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      },
+      "_meta": {
+        "title": "VAE 分块解码首帧"
+      }
+    },
+    "19": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "H3_Image_4MP_v2",
+        "images": [
+          "9",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存 4MP 首帧"
+      }
+    },
+    "10": {
+      "class_type": "HyperFlowLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_fl2va_hyperflow_flash_14b-int8_convrot.safetensors",
+        "weights_in": "auto"
+      },
+      "_meta": {
+        "title": "HyperFlow Flash 14B INT8"
+      }
+    },
+    "13": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_sol_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Sol VAE (FP16)"
+      }
+    },
+    "14": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Audio VAE (FP32)"
+      }
+    },
+    "20": {
+      "class_type": "MiniMaxH3ImageToVideo",
+      "inputs": {
+        "clip": [
+          "4",
+          0
+        ],
+        "vae": [
+          "13",
+          0
+        ],
+        "prompt": "visual_action:\nSmooth natural camera motion bringing the opening frame to life.\n\nsound_effects:\nRich ambient atmosphere matching the scene.\n\nnon_diegetic_music: N/A",
+        "width": 1344,
+        "height": 768,
+        "length": 124,
+        "first_frame": [
+          "9",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "HyperFlow 14B 视频条件 (1344x768)"
+      }
+    },
+    "22": {
+      "class_type": "HyperFlowSigmas",
+      "inputs": {
+        "model": [
+          "10",
+          0
+        ],
+        "steps": 6
+      },
+      "_meta": {
+        "title": "HyperFlow 6步 Sigma"
+      }
+    },
+    "21": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "euler"
+      },
+      "_meta": {
+        "title": "euler 采样器"
+      }
+    },
+    "23": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 1
+      },
+      "_meta": {
+        "title": "随机噪声"
+      }
+    },
+    "24": {
+      "class_type": "BasicGuider",
+      "inputs": {
+        "model": [
+          "10",
+          0
+        ],
+        "conditioning": [
+          "20",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "BasicGuider"
+      }
+    },
+    "25": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": [
+          "23",
+          0
+        ],
+        "guider": [
+          "24",
+          0
+        ],
+        "sampler": [
+          "21",
+          0
+        ],
+        "sigmas": [
+          "22",
+          0
+        ],
+        "latent_image": [
+          "20",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "SamplerCustomAdvanced"
+      }
+    },
+    "26": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "25",
+          0
+        ],
+        "vae": [
+          "13",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "视频解码"
+      }
+    },
+    "27": {
+      "class_type": "VAEDecodeAudio",
+      "inputs": {
+        "samples": [
+          "25",
+          0
+        ],
+        "vae": [
+          "14",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "音频解码"
+      }
+    },
+    "28": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "26",
+          0
+        ],
+        "fps": 24.0,
+        "audio": [
+          "27",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "合成音视频"
+      }
+    },
+    "29": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "28",
+          0
+        ],
+        "filename_prefix": "video/H3_4MP_HyperFlow_v2",
+        "format": "auto",
+        "format.codec": "auto"
+      },
+      "_meta": {
+        "title": "保存视频"
+      }
+    }
+  }
+}

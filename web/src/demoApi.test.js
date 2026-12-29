@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { demoApi, resetDemoState } from './demoApi.js';
 
-test('demoApi exposes all 39 public/builtin workflows and fetches details', async () => {
+test('demoApi exposes all 58 public/builtin workflows and fetches details', async () => {
   resetDemoState('/');
   const workflows = await demoApi('/api/workflows');
-  assert.equal(workflows.length, 39);
+  assert.equal(workflows.length, 58);
   const ids = new Set(workflows.map(w => w.id));
   assert.ok(ids.has('sdxl-txt2img'));
   assert.ok(ids.has('anima-base'));

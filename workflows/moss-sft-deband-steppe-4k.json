@@ -1,0 +1,421 @@
+{
+  "id": "moss-sft-deband-steppe-4k",
+  "name": "MOSS SFT DeBand+ → Steppe 1步 4K 潜空间超分",
+  "mode": "api",
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "moss_image_sft_deband_plus_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "MOSS SFT DeBand+ UNET (INT8)"
+      }
+    },
+    "2": {
+      "class_type": "ModelSamplingAuraFlow",
+      "inputs": {
+        "shift": 3.5,
+        "sampling": "flow",
+        "model": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "AuraFlow Shift"
+      }
+    },
+    "3": {
+      "class_type": "SkipLayerGuidanceDiTSimple",
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "double_layers": "",
+        "single_layers": "22, 24",
+        "start_percent": 0.0,
+        "end_percent": 1.0
+      },
+      "_meta": {
+        "title": "SLG (single_layers 22, 24)"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3.5_9b_w4a8_gptq.safetensors",
+        "type": "moss_image",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3.5-9B CLIP (W4A8 GPTQ)"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "flux2-vae_small.safetensors"
+      },
+      "_meta": {
+        "title": "FLUX.2 Small VAE"
+      }
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "1girl, painterly anime illustration, crisp lighting, clean hands, masterpiece",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "正向提示词"
+      }
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "lowres, blurry, banding, bad anatomy, extra fingers, mutated hands, missing limbs, watermark",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "反向提示词"
+      }
+    },
+    "8": {
+      "class_type": "EmptyFlux2LatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1536,
+        "batch_size": 1
+      },
+      "_meta": {
+        "title": "空 Latent (1024x1536)"
+      }
+    },
+    "9": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 25,
+        "cfg": 3.0,
+        "sampler_name": "er_sde",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "3",
+          0
+        ],
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "8",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "KSampler (er_sde/simple)"
+      }
+    },
+    "10": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "13",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      },
+      "_meta": {
+        "title": "VAE 分块解码 (4K 防 OOM)"
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "MOSS_SFT_Steppe_4K",
+        "images": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存图像"
+      }
+    },
+    "12": {
+      "class_type": "SteppeLoadUpscaler",
+      "inputs": {
+        "model_name": "steppe_flux_2_200M_1step.safetensors",
+        "dtype": "auto",
+        "compile": false,
+        "h3_tiling": "auto"
+      },
+      "_meta": {
+        "title": "Steppe FLUX.2 1-Step 潜空间放大"
+      }
+    },
+    "13": {
+      "class_type": "SteppeUpscaleLatent",
+      "inputs": {
+        "upscaler": [
+          "12",
+          0
+        ],
+        "latent": [
+          "9",
+          0
+        ],
+        "spatial": true,
+        "temporal": false,
+        "hff": -1.0,
+        "guidance": 1.0,
+        "steps": 0,
+        "seed": 1
+      },
+      "_meta": {
+        "title": "Steppe 2x 潜空间超分"
+      }
+    }
+  },
+  "mapping": {
+    "prompt": "6.text",
+    "negative_prompt": "7.text",
+    "seed": "9.seed",
+    "steps": "9.steps",
+    "cfg": "9.cfg",
+    "sampler": "9.sampler_name",
+    "scheduler": "9.scheduler",
+    "shift": "2.shift",
+    "width": "8.width",
+    "height": "8.height",
+    "batch_size": "8.batch_size",
+    "model": "1.unet_name",
+    "clip": "4.clip_name",
+    "vae": "5.vae_name",
+    "steppe_model": "12.model_name"
+  },
+  "model_fields": {
+    "model": "diffusion_models",
+    "clip": "text_encoders",
+    "vae": "vae",
+    "steppe_model": "latent_upscale_models"
+  },
+  "import_notes": "MOSS SFT DeBand+ 1024x1536 直出 Latent，经 Steppe-Flux.2 (200M 1-step) 在 FLUX.2 潜空间一步 2× 放大至 2048x3072 后使用 VAEDecodeTiled + flux2-vae_small 解码。依赖 ComfyUI-Steppe。",
+  "source_workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "moss_image_sft_deband_plus_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "MOSS SFT DeBand+ UNET (INT8)"
+      }
+    },
+    "2": {
+      "class_type": "ModelSamplingAuraFlow",
+      "inputs": {
+        "shift": 3.5,
+        "sampling": "flow",
+        "model": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "AuraFlow Shift"
+      }
+    },
+    "3": {
+      "class_type": "SkipLayerGuidanceDiTSimple",
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "double_layers": "",
+        "single_layers": "22, 24",
+        "start_percent": 0.0,
+        "end_percent": 1.0
+      },
+      "_meta": {
+        "title": "SLG (single_layers 22, 24)"
+      }
+    },
+    "4": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3.5_9b_w4a8_gptq.safetensors",
+        "type": "moss_image",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Qwen3.5-9B CLIP (W4A8 GPTQ)"
+      }
+    },
+    "5": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "flux2-vae_small.safetensors"
+      },
+      "_meta": {
+        "title": "FLUX.2 Small VAE"
+      }
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "1girl, painterly anime illustration, crisp lighting, clean hands, masterpiece",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "正向提示词"
+      }
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "lowres, blurry, banding, bad anatomy, extra fingers, mutated hands, missing limbs, watermark",
+        "clip": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "反向提示词"
+      }
+    },
+    "8": {
+      "class_type": "EmptyFlux2LatentImage",
+      "inputs": {
+        "width": 1024,
+        "height": 1536,
+        "batch_size": 1
+      },
+      "_meta": {
+        "title": "空 Latent (1024x1536)"
+      }
+    },
+    "9": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 25,
+        "cfg": 3.0,
+        "sampler_name": "er_sde",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "3",
+          0
+        ],
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "8",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "KSampler (er_sde/simple)"
+      }
+    },
+    "10": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": [
+          "13",
+          0
+        ],
+        "vae": [
+          "5",
+          0
+        ],
+        "tile_size": 512,
+        "overlap": 64,
+        "temporal_size": 64,
+        "temporal_overlap": 8
+      },
+      "_meta": {
+        "title": "VAE 分块解码 (4K 防 OOM)"
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "MOSS_SFT_Steppe_4K",
+        "images": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存图像"
+      }
+    },
+    "12": {
+      "class_type": "SteppeLoadUpscaler",
+      "inputs": {
+        "model_name": "steppe_flux_2_200M_1step.safetensors",
+        "dtype": "auto",
+        "compile": false,
+        "h3_tiling": "auto"
+      },
+      "_meta": {
+        "title": "Steppe FLUX.2 1-Step 潜空间放大"
+      }
+    },
+    "13": {
+      "class_type": "SteppeUpscaleLatent",
+      "inputs": {
+        "upscaler": [
+          "12",
+          0
+        ],
+        "latent": [
+          "9",
+          0
+        ],
+        "spatial": true,
+        "temporal": false,
+        "hff": -1.0,
+        "guidance": 1.0,
+        "steps": 0,
+        "seed": 1
+      },
+      "_meta": {
+        "title": "Steppe 2x 潜空间超分"
+      }
+    }
+  }
+}

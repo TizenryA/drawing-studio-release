@@ -1,0 +1,306 @@
+{
+  "id": "upscale-relayvsr-4x",
+  "name": "RelayVSR 4x [原生 ComfyUI INT8] · 极速保音视频超分",
+  "mode": "img2img",
+  "workflow": {
+    "1": {
+      "class_type": "LoadVideo",
+      "inputs": {
+        "file": "input.mp4"
+      },
+      "_meta": {
+        "title": "输入视频"
+      }
+    },
+    "2": {
+      "class_type": "GetVideoComponents",
+      "inputs": {
+        "video": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "分离画面/音频/帧率"
+      }
+    },
+    "3": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "relayvsr_x4_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "RelayVSR x4 UNET (INT8)"
+      }
+    },
+    "4": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "relayvsr_flash_vae_x4_fp32.safetensors"
+      },
+      "_meta": {
+        "title": "RelayVSR Flash VAE x4 (FP32)"
+      }
+    },
+    "5": {
+      "class_type": "RelayVSRConditioning",
+      "inputs": {
+        "model": [
+          "3",
+          0
+        ],
+        "images": [
+          "2",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "RelayVSR 条件与关键帧 Latent"
+      }
+    },
+    "6": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 1,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "3",
+          0
+        ],
+        "positive": [
+          "5",
+          0
+        ],
+        "negative": [
+          "5",
+          0
+        ],
+        "latent_image": [
+          "5",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "1步推理 (euler/simple cfg=1)"
+      }
+    },
+    "7": {
+      "class_type": "VSRDecode",
+      "inputs": {
+        "vae": [
+          "4",
+          0
+        ],
+        "samples": [
+          "6",
+          0
+        ],
+        "images": [
+          "2",
+          0
+        ],
+        "detail": 0.9
+      },
+      "_meta": {
+        "title": "VSR Flash 解码 (保高频细节)"
+      }
+    },
+    "8": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "7",
+          0
+        ],
+        "fps": [
+          "2",
+          2
+        ],
+        "audio": [
+          "2",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "合成音视频"
+      }
+    },
+    "9": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "8",
+          0
+        ],
+        "filename_prefix": "video/RelayVSR_4x",
+        "format": "auto",
+        "format.codec": "auto"
+      },
+      "_meta": {
+        "title": "保存 4x 超分视频"
+      }
+    }
+  },
+  "mapping": {
+    "source_video": "1.file",
+    "model": "3.unet_name",
+    "vae": "4.vae_name",
+    "seed": "6.seed",
+    "steps": "6.steps",
+    "detail": "7.detail"
+  },
+  "model_fields": {
+    "model": "diffusion_models",
+    "vae": "vae"
+  },
+  "import_notes": "ComfyUI 原生 RelayVSR 4× 视频超分（零第三方节点依赖）：每 15 帧走 1 步扩散关键帧，VSRDecode Flash VAE 融合原帧恢复全部细节并完整保留原音频与帧率。可手动切 relayvsr_x2_lightx2v_int8_convrot + relayvsr_flash_vae_x2_fp32 做 2×。",
+  "source_workflow": {
+    "1": {
+      "class_type": "LoadVideo",
+      "inputs": {
+        "file": "input.mp4"
+      },
+      "_meta": {
+        "title": "输入视频"
+      }
+    },
+    "2": {
+      "class_type": "GetVideoComponents",
+      "inputs": {
+        "video": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "分离画面/音频/帧率"
+      }
+    },
+    "3": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "relayvsr_x4_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "RelayVSR x4 UNET (INT8)"
+      }
+    },
+    "4": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "relayvsr_flash_vae_x4_fp32.safetensors"
+      },
+      "_meta": {
+        "title": "RelayVSR Flash VAE x4 (FP32)"
+      }
+    },
+    "5": {
+      "class_type": "RelayVSRConditioning",
+      "inputs": {
+        "model": [
+          "3",
+          0
+        ],
+        "images": [
+          "2",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "RelayVSR 条件与关键帧 Latent"
+      }
+    },
+    "6": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 1,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "3",
+          0
+        ],
+        "positive": [
+          "5",
+          0
+        ],
+        "negative": [
+          "5",
+          0
+        ],
+        "latent_image": [
+          "5",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "1步推理 (euler/simple cfg=1)"
+      }
+    },
+    "7": {
+      "class_type": "VSRDecode",
+      "inputs": {
+        "vae": [
+          "4",
+          0
+        ],
+        "samples": [
+          "6",
+          0
+        ],
+        "images": [
+          "2",
+          0
+        ],
+        "detail": 0.9
+      },
+      "_meta": {
+        "title": "VSR Flash 解码 (保高频细节)"
+      }
+    },
+    "8": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": [
+          "7",
+          0
+        ],
+        "fps": [
+          "2",
+          2
+        ],
+        "audio": [
+          "2",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "合成音视频"
+      }
+    },
+    "9": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": [
+          "8",
+          0
+        ],
+        "filename_prefix": "video/RelayVSR_4x",
+        "format": "auto",
+        "format.codec": "auto"
+      },
+      "_meta": {
+        "title": "保存 4x 超分视频"
+      }
+    }
+  }
+}

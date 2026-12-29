@@ -1,0 +1,153 @@
+{
+  "id": "upscale-kandinsky-imagesr-27b",
+  "name": "Kandinsky ImageSR 2.0 (2.7B) · 一步 1x/2x/4x 极速图像超分",
+  "mode": "img2img",
+  "workflow": {
+    "1": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "input.png"
+      },
+      "_meta": {
+        "title": "输入图像"
+      }
+    },
+    "2": {
+      "class_type": "LVKandinskySRModel",
+      "inputs": {
+        "transformer": "kandinsky_imagesr_2.0_2.7B_int8_convrot.safetensors",
+        "precision": "bfloat16",
+        "residual_dtype": "float32"
+      },
+      "_meta": {
+        "title": "Kandinsky ImageSR 2.0 (2.7B INT8)"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "ae.safetensors"
+      },
+      "_meta": {
+        "title": "FLUX.1 VAE (ae.safetensors)"
+      }
+    },
+    "4": {
+      "class_type": "LVKandinskySRUpscale",
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "image": [
+          "1",
+          0
+        ],
+        "upscale_by": 2,
+        "creativity": 3,
+        "band_px": 64
+      },
+      "_meta": {
+        "title": "Kandinsky ImageSR 一步超分"
+      }
+    },
+    "5": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "Kandinsky_ImageSR_2x",
+        "images": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存超分图像"
+      }
+    }
+  },
+  "mapping": {
+    "image": "1.image",
+    "kandinsky_model": "2.transformer",
+    "precision": "2.precision",
+    "vae": "3.vae_name",
+    "upscale_by": "4.upscale_by",
+    "creativity": "4.creativity",
+    "band_px": "4.band_px"
+  },
+  "model_fields": {
+    "kandinsky_model": "diffusion_models",
+    "vae": "vae"
+  },
+  "import_notes": "Kandinsky ImageSR 2.0 (Prune 2.7B INT8) 一步确定性超分，支持 1x/2x/4x，creativity=0..8（3~4 最稳）。必须使用 FLUX.1 ae.safetensors，不可替换为 flux2-vae。依赖 ComfyUI-Kandinsky-ImageSR。",
+  "source_workflow": {
+    "1": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "input.png"
+      },
+      "_meta": {
+        "title": "输入图像"
+      }
+    },
+    "2": {
+      "class_type": "LVKandinskySRModel",
+      "inputs": {
+        "transformer": "kandinsky_imagesr_2.0_2.7B_int8_convrot.safetensors",
+        "precision": "bfloat16",
+        "residual_dtype": "float32"
+      },
+      "_meta": {
+        "title": "Kandinsky ImageSR 2.0 (2.7B INT8)"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "ae.safetensors"
+      },
+      "_meta": {
+        "title": "FLUX.1 VAE (ae.safetensors)"
+      }
+    },
+    "4": {
+      "class_type": "LVKandinskySRUpscale",
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "image": [
+          "1",
+          0
+        ],
+        "upscale_by": 2,
+        "creativity": 3,
+        "band_px": 64
+      },
+      "_meta": {
+        "title": "Kandinsky ImageSR 一步超分"
+      }
+    },
+    "5": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "Kandinsky_ImageSR_2x",
+        "images": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "保存超分图像"
+      }
+    }
+  }
+}

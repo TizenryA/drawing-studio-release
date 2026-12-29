@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 import logging
@@ -76,6 +77,47 @@ _ACTIVE_RUNTIME_STATES = {
     'allocating', 'waiting_for_capacity', 'bootstrapping', 'syncing',
     'starting', 'starting_comfy', 'ready', 'stopping', 'allocation_unknown',
 }
+
+
+def normalize_handoff_gpu(handoff: dict | None) -> str:
+    """Resolve canonical Colab GPU tier (L4/A100/A100_80GB/G4/H100/T4/V100/CPU), preferring observed actual_gpu."""
+    h = handoff if isinstance(handoff, dict) else {}
+    known = {'G4', 'H100', 'A100', 'A100_80GB', 'L4', 'V100', 'T4', 'CPU'}
+    actual = str(h.get('actual_gpu') or '').strip().upper()
+    if actual:
+        if actual in known:
+            return actual
+        if 'A100' in actual and '80GB' in actual:
+            return 'A100_80GB'
+        for token in ('H100', 'A100', 'L4', 'V100', 'T4', 'G4'):
+            if token in actual:
+                return token
+        if 'BLACKWELL' in actual or 'PRO 6000' in actual or 'RTX PRO' in actual:
+            return 'G4'
+        if actual == 'CPU':
+            return 'CPU'
+    raw_gpu = str(h.get('gpu') or '').strip().upper()
+    if raw_gpu in known:
+        return raw_gpu
+    if 'A100' in raw_gpu and '80GB' in raw_gpu:
+        return 'A100_80GB'
+    for token in ('H100', 'A100', 'L4', 'V100', 'T4', 'G4'):
+        if token in raw_gpu:
+            return token
+    if 'BLACKWELL' in raw_gpu or 'PRO 6000' in raw_gpu or 'RTX PRO' in raw_gpu:
+        return 'G4'
+    raise AdapterError(f'无法识别待移交实例的 GPU 型号：{actual or raw_gpu or "unknown"}')
+
+
+def _current_ledger_balance(ledger, account_id: str) -> float | None:
+    if ledger is None:
+        return None
+    acct = (getattr(ledger, 'data', None) or {}).get('accounts', {}).get(account_id)
+    if isinstance(acct, dict):
+        bal = acct.get('last_balance')
+        if isinstance(bal, (int, float)) and math.isfinite(bal):
+            return float(bal)
+    return None
 _HARD_QUOTA_OUTCOMES = {
     2, 3, 5,
     'OUTCOME_QUOTA_EXCEEDED_USAGE_TIME',
@@ -930,6 +972,387 @@ class Runtime:
                     error='启动被取消' if isinstance(exc, asyncio.CancelledError) else str(exc) if isinstance(exc, AdapterError) else '启动失败，请检查连接与初始化日志',
                 )
                 await self._event(state, self.handle['error'])
+                raise
+            finally:
+                self._starting_task = None
+
+    def validate_adopt_target(self, handoff: dict, *, mode: str | None = None) -> tuple[str, str]:
+        """Validate drawing runtime readiness & handoff handle BEFORE detaching the source LLM VM."""
+        if self.lifecycle_lock.locked() or self.handle.get('endpoint') or self.handle.get('state') in _ACTIVE_RUNTIME_STATES:
+            raise AdapterError('绘画机器正在运行或启动中，无法同卡接管')
+        if not isinstance(handoff, dict) or not handoff.get('endpoint') or not handoff.get('proxy_url') or not handoff.get('proxy_token'):
+            raise AdapterError('缺少有效的可接管 Colab 实例句柄')
+        card_gpu = normalize_handoff_gpu(handoff)
+        eff_mode = str(mode or self.settings().get('mode') or handoff.get('mode') or 'temporary').strip() or 'temporary'
+        return card_gpu, eff_mode
+
+    async def detach_for_handoff(self, *, target_label: str = 'LLM') -> dict:
+        """Stop ComfyUI inside the Colab VM to free VRAM and hand over the live VM handle without unassigning."""
+        async with self.lifecycle_lock:
+            endpoint = self.handle.get('endpoint')
+            state = self.handle.get('state')
+            if not endpoint or state not in {'ready', 'error'}:
+                raise AdapterError('当前绘画机器未处于可同卡移交的运行状态')
+            card_gpu = normalize_handoff_gpu(self.handle)
+            # Read bootstrap script BEFORE transitioning to stopping so missing files never strand the state.
+            bootstrap_code = (ROOT / 'colab' / 'bootstrap.py').read_text(encoding='utf-8')
+            stop_snippet = (
+                bootstrap_code
+                + "\n"
+                + "import json as _h_json, os as _h_os, signal as _h_signal, subprocess as _h_sub, time as _h_time\n"
+                + "from pathlib import Path as _HPath\n"
+                + "_h_err = None\n"
+                + "try:\n"
+                + "    _stop()\n"
+                + "except Exception as _exc:\n"
+                + "    _h_err = str(_exc)\n"
+                + "_comfy_main = str(_HPath('/content/DrawingStudio/ComfyUI/main.py')).encode()\n"
+                + "_my_pid = _h_os.getpid()\n"
+                + "_my_pgid = _h_os.getpgid(0)\n"
+                + "def _is_zombie(pid):\n"
+                + "    try:\n"
+                + "        for _ln in _HPath(f'/proc/{pid}/status').read_text(errors='replace').splitlines():\n"
+                + "            if _ln.startswith('State:'):\n"
+                + "                return 'Z' in _ln.split(':', 1)[1]\n"
+                + "    except Exception:\n"
+                + "        return True\n"
+                + "    return False\n"
+                + "def _scan_comfy_pids():\n"
+                + "    found = []\n"
+                + "    for _e in _HPath('/proc').iterdir():\n"
+                + "        if not _e.name.isdigit():\n"
+                + "            continue\n"
+                + "        _p = int(_e.name)\n"
+                + "        if _p == _my_pid or _is_zombie(_p):\n"
+                + "            continue\n"
+                + "        try:\n"
+                + "            if _comfy_main in (_e / 'cmdline').read_bytes():\n"
+                + "                found.append(_p)\n"
+                + "        except Exception:\n"
+                + "            pass\n"
+                + "    return found\n"
+                + "def _safe_signal(pid, sig):\n"
+                + "    try:\n"
+                + "        pg = _h_os.getpgid(pid)\n"
+                + "        if pg != _my_pgid:\n"
+                + "            _h_os.killpg(pg, sig)\n"
+                + "        else:\n"
+                + "            _h_os.kill(pid, sig)\n"
+                + "    except Exception:\n"
+                + "        try:\n"
+                + "            _h_os.kill(pid, sig)\n"
+                + "        except Exception:\n"
+                + "            pass\n"
+                + "_extra = _scan_comfy_pids()\n"
+                + "for _p in _extra:\n"
+                + "    _safe_signal(_p, _h_signal.SIGTERM)\n"
+                + "_deadline = _h_time.monotonic() + 10.0\n"
+                + "while _h_time.monotonic() < _deadline and _scan_comfy_pids():\n"
+                + "    _h_time.sleep(0.25)\n"
+                + "for _p in _scan_comfy_pids():\n"
+                + "    _safe_signal(_p, _h_signal.SIGKILL)\n"
+                + "if _extra:\n"
+                + "    _h_time.sleep(0.5)\n"
+                + "_rem = _scan_comfy_pids()\n"
+                + "_gpu_apps = []\n"
+                + "_smi_rc = 0\n"
+                + "_smi_err = ''\n"
+                + f"_is_cpu = {card_gpu == 'CPU'!r}\n"
+                + "if not _is_cpu:\n"
+                + "    _vram_deadline = _h_time.monotonic() + 5.0\n"
+                + "    while True:\n"
+                + "        _out = _h_sub.run(['nvidia-smi', '--query-compute-apps=pid,used_memory', '--format=csv,noheader,nounits'], capture_output=True, text=True)\n"
+                + "        _smi_rc = int(_out.returncode)\n"
+                + "        _smi_err = (_out.stderr or '').strip()\n"
+                + "        if _smi_rc != 0:\n"
+                + "            break\n"
+                + "        _gpu_apps = [ln.strip() for ln in (_out.stdout or '').splitlines() if ln.strip()]\n"
+                + "        if not _gpu_apps or _h_time.monotonic() >= _vram_deadline:\n"
+                + "            break\n"
+                + "        _h_time.sleep(0.5)\n"
+                + "_ok = (_h_err is None) and (len(_rem) == 0) and (_smi_rc == 0) and (len(_gpu_apps) == 0)\n"
+                + "print('HANDOFF_COMFY_STOPPED:' + _h_json.dumps({'ok': _ok, 'remaining_pids': _rem, 'gpu_apps': _gpu_apps, 'smi_rc': _smi_rc, 'smi_err': _smi_err, 'stop_err': _h_err}))\n"
+            )
+            prev_handle = copy.deepcopy(self.handle)
+            entered_stopping = False
+            try:
+                # Transition to stopping BEFORE terminating ComfyUI so schedulers/UI stop dispatching new work.
+                entered_stopping = True
+                await self._event('stopping', f'正在停止 ComfyUI 释放显存，准备同卡移交至 {target_label}…')
+                res = await self.execute(stop_snippet, timeout=45)
+                if res.get('executionError'):
+                    raise AdapterError(f'执行停止脚本出错：{res["executionError"]}')
+                marker = next(
+                    (ln[len('HANDOFF_COMFY_STOPPED:'):] for ln in (res.get('stdout') or '').splitlines() if ln.startswith('HANDOFF_COMFY_STOPPED:')),
+                    None,
+                )
+                if not marker:
+                    raise AdapterError('未收到 ComfyUI 停止与显存释放确认信号')
+                info = json.loads(marker)
+                if not info.get('ok'):
+                    if info.get('stop_err'):
+                        raise AdapterError(f'ComfyUI 停止脚本执行异常：{info.get("stop_err")}')
+                    if info.get('smi_rc', 0) != 0:
+                        raise AdapterError(f'nvidia-smi 显存校验失败（rc={info.get("smi_rc")}）：{info.get("smi_err") or "unknown"}')
+                    raise AdapterError(
+                        f'ComfyUI 进程或显存未能完全释放（remaining={info.get("remaining_pids")}, gpu_apps={info.get("gpu_apps")}）'
+                    )
+                # Refresh quota inside cancellation-protected block to establish a fresh CU boundary.
+                try:
+                    await asyncio.wait_for(self.quota(force=True), timeout=3)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+            except BaseException as exc:
+                # Never restore fake 'ready' after entering stopping: keep live endpoint in 'error' so user can retry or stop safely.
+                if entered_stopping:
+                    latest_conn = {
+                        k: self.handle.get(k) for k in ('proxy_url', 'proxy_token', 'proxy_expires_at', 'kernel_id')
+                        if self.handle.get(k) is not None
+                    }
+                    err_msg = (
+                        '同卡移交被取消，已保留原实例（状态待确认）'
+                        if isinstance(exc, asyncio.CancelledError)
+                        else f'停止 ComfyUI 释放显存失败，已中止同卡移交并保留原实例：{exc}'
+                    )
+                    recovered = copy.deepcopy(prev_handle)
+                    recovered.update(latest_conn)
+                    recovered['state'] = 'error'
+                    recovered['ready_at'] = None
+                    recovered['error'] = err_msg
+                    recovered['message'] = err_msg
+                    self.handle = recovered
+                    self._save()
+                    try:
+                        await asyncio.shield(self._safe_event('error', err_msg))
+                    except Exception:
+                        pass
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise AdapterError(f'停止 ComfyUI 释放显存失败，已中止同卡移交并保留原实例：{exc}') from None
+
+            # From here to return is strictly synchronous (zero await points) so cancellation can never orphan the handle.
+            aid = self._effective_account_id(self.handle.get('colab_account'))
+            current_balance = _current_ledger_balance(self.cu_ledger, aid)
+            latest_snapshot = copy.deepcopy(prev_handle)
+            for k in ('proxy_url', 'proxy_token', 'proxy_expires_at', 'kernel_id'):
+                if self.handle.get(k) is not None:
+                    latest_snapshot[k] = self.handle.get(k)
+            handoff = {
+                k: latest_snapshot.get(k) for k in (
+                    'endpoint', 'proxy_url', 'proxy_token', 'proxy_expires_at',
+                    'kernel_id', 'assign_params', 'request_id', 'colab_account',
+                    'gpu', 'actual_gpu', 'high_ram', 'mode',
+                )
+            }
+            handoff['gpu'] = card_gpu
+            handoff['handoff_balance'] = current_balance
+            handoff['_source_handle'] = latest_snapshot
+            if self.cu_ledger is not None:
+                try:
+                    self.cu_ledger.end_session(self.scope, reason='handoff_to_llm')
+                except Exception as exc:
+                    log.warning('CU ledger end_session on handoff failed: %s', exc)
+            prev_logs = list(self.handle.get('logs') or [])[-180:]
+            reason_text = f'已同卡移交至 {target_label}（保留 Colab 实例 {endpoint}）'
+            handoff['_off_reason'] = reason_text
+            self.handle = {
+                'state': 'off',
+                'stopped_at': time.time(),
+                'stop_reason': reason_text,
+                'stop_trigger': 'handoff',
+                'logs': prev_logs,
+            }
+            self._save()
+            self._health_failures = 0
+            self._kernel_verified_id = None
+            self._kernel_verified_at = 0.0
+            return handoff
+
+    def restore_from_handoff(self, handoff: dict, error_message: str) -> dict:
+        """Restore complete source handle (in error state, never fake ready) and CU session if target reservation fails."""
+        prev = copy.deepcopy(handoff.get('_source_handle') or {})
+        if not prev:
+            prev = {
+                k: handoff[k] for k in (
+                    'endpoint', 'proxy_url', 'proxy_token', 'proxy_expires_at',
+                    'kernel_id', 'assign_params', 'request_id', 'colab_account',
+                    'gpu', 'actual_gpu', 'high_ram', 'mode',
+                )
+                if handoff.get(k) is not None
+            }
+        prev['state'] = 'error'
+        prev['ready_at'] = None
+        prev['error'] = error_message
+        prev['message'] = error_message
+        prev['stopped_at'] = None
+        prev['stop_reason'] = None
+        prev['stop_trigger'] = None
+        self.handle = prev
+        self._save()
+        if self.cu_ledger is not None and prev.get('endpoint'):
+            aid = self._effective_account_id(prev.get('colab_account'))
+            try:
+                self.cu_ledger.bind_endpoint(
+                    self.scope,
+                    prev['endpoint'],
+                    gpu=handoff.get('gpu') or prev.get('gpu') or 'L4',
+                    account_id=aid,
+                    start_balance=handoff.get('handoff_balance'),
+                )
+            except Exception as exc:
+                log.warning('CU ledger restore bind_endpoint on handoff rollback failed: %s', exc)
+        return self._public()
+
+    def rollback_adopt(self, endpoint: str | None = None, prev_handle: dict | None = None) -> None:
+        """Undo a local adopt reservation without ever calling Colab unassign."""
+        if endpoint and self.handle.get('endpoint') != endpoint:
+            return
+        self.handle = copy.deepcopy(prev_handle) if isinstance(prev_handle, dict) else {'state': 'off'}
+        self._kernel_verified_id = None
+        self._kernel_verified_at = 0.0
+        try:
+            self._save()
+        except Exception as exc:
+            log.warning('Failed to persist target rollback_adopt for image runtime: %s', exc)
+        if self.cu_ledger is not None:
+            try:
+                act = self.cu_ledger.data.get('scopes', {}).get(self.scope, {}).get('active_session')
+                if isinstance(act, dict) and (not endpoint or act.get('endpoint') == endpoint):
+                    self.cu_ledger.end_session(self.scope, reason='adopt_rollback')
+            except Exception as exc:
+                log.warning('Failed to clean CU ledger on image rollback_adopt: %s', exc)
+
+    def reserve_adopt(self, handoff: dict, *, mode: str | None = None) -> dict:
+        """Atomically claim a handed-off Colab VM handle for ComfyUI without allocating a new instance."""
+        card_gpu, eff_mode = self.validate_adopt_target(handoff, mode=mode)
+        prev_target_handle = copy.deepcopy(self.handle)
+        aid = normalize_colab_account_id(handoff.get('colab_account') or self.oauth.active_account_id)
+        now = time.time()
+        msg = f'同卡从 LLM 接管 {card_gpu} 至 ComfyUI（{handoff["endpoint"]}）'
+        try:
+            self.handle = {
+                'state': 'bootstrapping',
+                'gpu': card_gpu,
+                'actual_gpu': handoff.get('actual_gpu') or card_gpu,
+                'mode': eff_mode,
+                'colab_account': aid,
+                'high_ram': bool(handoff.get('high_ram')),
+                'gpu_strategy': 'single',
+                'candidate_gpus': [card_gpu],
+                'min_vram_gb': 0.0,
+                'retry_attempt': 0,
+                'retry_max': 0,
+                'retry_interval': 30.0,
+                'next_retry_at': None,
+                'current_target_gpu': card_gpu,
+                'endpoint': handoff['endpoint'],
+                'proxy_url': handoff['proxy_url'],
+                'proxy_token': handoff['proxy_token'],
+                'proxy_expires_at': handoff.get('proxy_expires_at') or (now + 3600),
+                'kernel_id': handoff.get('kernel_id'),
+                'assign_params': handoff.get('assign_params'),
+                'request_id': handoff.get('request_id'),
+                'session_start_balance': handoff.get('handoff_balance'),
+                'started_at': now,
+                'ready_at': None,
+                'stopped_at': None,
+                'stop_reason': None,
+                'stop_trigger': None,
+                'last_activity': now,
+                'error': None,
+                'message': msg,
+                'logs': [{'time': now, 'state': 'bootstrapping', 'message': msg}],
+            }
+            self._kernel_verified_id = None
+            self._kernel_verified_at = 0.0
+            self.last_activity = now
+            self._save()
+            if self.cu_ledger is not None:
+                self.cu_ledger.bind_endpoint(
+                    self.scope,
+                    handoff['endpoint'],
+                    gpu=card_gpu,
+                    account_id=aid,
+                    start_balance=handoff.get('handoff_balance'),
+                )
+            return self._public()
+        except BaseException:
+            # Guarantee target never retains partial ownership on failure (eliminates dual ownership).
+            self.rollback_adopt(endpoint=handoff.get('endpoint'), prev_handle=prev_target_handle)
+            raise
+
+    async def _safe_event(self, state=None, message=None):
+        """Best-effort event broadcast: never overwrite confirmed runtime state or mask original exceptions."""
+        if state:
+            self._save(state=state)
+        try:
+            await self._event(state, message)
+        except Exception as exc:
+            log.warning('Best-effort runtime event(%s) failed: %s', state, exc)
+
+    async def adopt_bootstrap(self, handoff: dict) -> dict:
+        """Bootstrap ComfyUI on an already-claimed handed-off Colab VM."""
+        expected_endpoint = handoff.get('endpoint')
+        async with self.lifecycle_lock:
+            if not expected_endpoint or self.handle.get('endpoint') != expected_endpoint:
+                log.info('Skipping stale image adopt_bootstrap for endpoint %s (current=%s)', expected_endpoint, self.handle.get('endpoint'))
+                return self._public()
+            self._starting_task = asyncio.current_task()
+            try:
+                card_gpu = normalize_handoff_gpu(handoff)
+                await self._safe_event('bootstrapping', f'同卡接管 {card_gpu} 成功，正在启动完整 ComfyUI')
+                code = (ROOT / 'colab' / 'bootstrap.py').read_text(encoding='utf-8')
+                config = {
+                    'cpu': card_gpu == 'CPU',
+                    'comfy_ref': self.settings().get('comfy_ref', 'master'),
+                    'custom_nodes': self.settings().get('custom_nodes', []),
+                    'comfy_workers': int(self.settings().get('comfy_workers', 1)),
+                }
+                result = await self.execute(code + '\nbootstrap(' + repr(config) + ')', timeout=1800)
+                if self.handle.get('endpoint') != expected_endpoint:
+                    return self._public()
+                if result.get('executionError'):
+                    raise AdapterError('同卡切换后 ComfyUI 初始化失败，请检查启动日志')
+                gpu_probe_expr = "'CPU'" if card_gpu == 'CPU' else "subprocess.getoutput('nvidia-smi --query-gpu=name --format=csv,noheader')"
+                probe = await self.execute(
+                    f"import json,requests,subprocess\nprint('DRAWING_READY:'+json.dumps({{'comfy': requests.get('http://127.0.0.1:8188/system_stats',timeout=15).status_code == 200, 'gpu': {gpu_probe_expr}}}))",
+                    timeout=30,
+                )
+                if self.handle.get('endpoint') != expected_endpoint:
+                    return self._public()
+                line = next((v for v in probe['stdout'].splitlines() if v.startswith('DRAWING_READY:')), None)
+                if probe.get('executionError') or not line or not json.loads(line[14:]).get('comfy'):
+                    raise AdapterError('ComfyUI 真实就绪探测失败')
+                self._save(actual_gpu=json.loads(line[14:]).get('gpu'), error=None, disconnected_at=None)
+                try:
+                    await asyncio.wait_for(self.quota(force=True), timeout=8)
+                except Exception:
+                    pass
+                self._health_failures = 0
+                ready_ts = time.time()
+                self.last_activity = ready_ts
+                self._save(
+                    state='ready',
+                    ready_at=ready_ts,
+                    last_activity=ready_ts,
+                    next_retry_at=None,
+                    stopped_at=None,
+                    stop_reason=None,
+                    stop_trigger=None,
+                )
+                await self._safe_event('ready', f'ComfyUI 已在同张 {card_gpu} 就绪')
+                return self._public()
+            except BaseException as exc:
+                if self.handle.get('endpoint') == expected_endpoint:
+                    self._save(
+                        state='error',
+                        ready_at=None,
+                        next_retry_at=None,
+                        error='启动被取消' if isinstance(exc, asyncio.CancelledError) else str(exc) if isinstance(exc, AdapterError) else '同卡切换 ComfyUI 失败，请检查连接与日志',
+                    )
+                    await self._safe_event('error', self.handle['error'])
                 raise
             finally:
                 self._starting_task = None

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import inspect
 import json
 import logging
@@ -31,9 +32,11 @@ from .runtime import (
     TunnelRequestError,
     _classify_assign_payload,
     _classify_http_error,
+    _current_ledger_balance,
     _strip_xssi,
     effective_gpu_vram_gb,
     normalize_colab_account_id,
+    normalize_handoff_gpu,
     normalize_start_policy,
     private_json,
 )
@@ -1420,11 +1423,421 @@ class LlmRuntime:
             finally:
                 self._starting_task = None
 
+    def validate_adopt_target(self, handoff: dict, payload: dict | None = None) -> tuple[dict, str]:
+        """Validate LLM readiness & GPU compatibility BEFORE detaching the source drawing VM."""
+        if self.lifecycle_lock.locked() or self.handle.get('endpoint') or self.handle.get('state') in _ACTIVE_LLM_STATES:
+            raise AdapterError('大模型机器正在运行、启动或待协调，无法同卡接管')
+        if not isinstance(handoff, dict) or not handoff.get('endpoint') or not handoff.get('proxy_url') or not handoff.get('proxy_token'):
+            raise AdapterError('缺少有效的可接管 Colab 实例句柄')
+        card_gpu = normalize_handoff_gpu(handoff)
+        merged = dict(payload) if isinstance(payload, dict) else {}
+        merged['gpu'] = card_gpu
+        merged['gpu_strategy'] = 'single'
+        if handoff.get('colab_account'):
+            merged.setdefault('account_id', handoff['colab_account'])
+        candidate = normalize_llm_config(merged, self._config)
+        validate_ninfer_gpu_compatibility(candidate, [card_gpu], gpu_strategy='single')
+        return candidate, card_gpu
+
+    def rollback_adopt(self, endpoint: str | None = None, prev_handle: dict | None = None, prev_adopted_cfg: dict | None = None) -> None:
+        """Undo a local adopt reservation without ever calling Colab unassign."""
+        if endpoint and self.handle.get('endpoint') != endpoint:
+            return
+        self.handle = copy.deepcopy(prev_handle) if isinstance(prev_handle, dict) else {'state': 'off'}
+        self._adopted_config = copy.deepcopy(prev_adopted_cfg) if isinstance(prev_adopted_cfg, dict) else None
+        self._control_kernel_id = self.handle.get('kernel_id')
+        self._kernel_verified_at = 0.0
+        try:
+            self._save()
+        except Exception as exc:
+            log.warning('Failed to persist target rollback_adopt for LLM runtime: %s', exc)
+        if self.cu_ledger is not None:
+            try:
+                act = self.cu_ledger.data.get('scopes', {}).get(self.scope, {}).get('active_session')
+                if isinstance(act, dict) and (not endpoint or act.get('endpoint') == endpoint):
+                    self.cu_ledger.end_session(self.scope, reason='adopt_rollback')
+            except Exception as exc:
+                log.warning('Failed to clean CU ledger on LLM rollback_adopt: %s', exc)
+
+    def reserve_adopt(self, handoff: dict, payload: dict | None = None) -> dict:
+        """Atomically claim a handed-off Colab VM handle for LLM serving without allocating a new instance."""
+        candidate, card_gpu = self.validate_adopt_target(handoff, payload)
+        prev_target_handle = copy.deepcopy(self.handle)
+        prev_adopted_cfg = copy.deepcopy(getattr(self, '_adopted_config', None))
+        # Do not mutate persisted llm_config.json during same-GPU handoff; keep session-scoped adopted_config instead.
+        self._adopted_config = dict(candidate)
+        cfg = self._adopted_config
+        aid = self._effective_account_id(handoff.get('colab_account') or cfg.get('account_id') or None)
+        now = time.time()
+        self._schedule_close_proxy_pool()
+        self._control_kernel_id = handoff.get('kernel_id')
+        self._kernel_verified_at = 0.0
+        msg = f'同卡从绘画接管 {card_gpu} 至 LLM（{handoff["endpoint"]}）'
+        try:
+            self.handle = {
+                'state': 'bootstrapping',
+                'gpu': card_gpu,
+                'actual_gpu': handoff.get('actual_gpu') or card_gpu,
+                'mode': cfg['mode'],
+                'engine': cfg.get('engine', 'llama_cpp'),
+                'high_ram': bool(handoff.get('high_ram')),
+                'colab_account': aid,
+                'gpu_strategy': 'single',
+                'candidate_gpus': [card_gpu],
+                'min_vram_gb': 0.0,
+                'retry_attempt': 0,
+                'retry_max': 0,
+                'retry_interval': 30.0,
+                'next_retry_at': None,
+                'current_target_gpu': card_gpu,
+                'endpoint': handoff['endpoint'],
+                'proxy_url': handoff['proxy_url'],
+                'proxy_token': handoff['proxy_token'],
+                'proxy_expires_at': handoff.get('proxy_expires_at') or (now + 3600),
+                'kernel_id': handoff.get('kernel_id'),
+                'assign_params': handoff.get('assign_params'),
+                'request_id': handoff.get('request_id'),
+                'session_start_balance': handoff.get('handoff_balance'),
+                'adopted_config': dict(cfg),
+                'model_alias': cfg['model_alias'],
+                'repo_id': cfg['repo_id'],
+                'filename': cfg['filename'],
+                'started_at': now,
+                'ready_at': None,
+                'stopped_at': None,
+                'stop_reason': None,
+                'stop_trigger': None,
+                'last_activity': now,
+                'error': None,
+                'message': msg,
+                'logs': [{'time': now, 'state': 'bootstrapping', 'message': msg}],
+            }
+            self.last_activity = now
+            self._save()
+            if self.cu_ledger is not None:
+                self.cu_ledger.bind_endpoint(
+                    self.scope,
+                    handoff['endpoint'],
+                    gpu=card_gpu,
+                    model=cfg['model_alias'],
+                    account_id=aid,
+                    start_balance=handoff.get('handoff_balance'),
+                )
+            return self._public()
+        except BaseException:
+            # Guarantee target never retains partial ownership on failure (eliminates dual ownership).
+            self.rollback_adopt(
+                endpoint=handoff.get('endpoint'),
+                prev_handle=prev_target_handle,
+                prev_adopted_cfg=prev_adopted_cfg,
+            )
+            raise
+
+    async def _safe_event(self, state=None, message=None):
+        """Best-effort event broadcast: never overwrite confirmed LLM state or mask original exceptions."""
+        if state:
+            self._save(state=state)
+        try:
+            await self._event(state, message)
+        except Exception as exc:
+            log.warning('Best-effort LLM event(%s) failed: %s', state, exc)
+
+    async def adopt_bootstrap(self, handoff: dict) -> dict:
+        """Bootstrap llama-server / ninfer-serve on an already-claimed handed-off Colab VM."""
+        expected_endpoint = handoff.get('endpoint')
+        async with self.lifecycle_lock:
+            if not expected_endpoint or self.handle.get('endpoint') != expected_endpoint:
+                log.info('Skipping stale LLM adopt_bootstrap for endpoint %s (current=%s)', expected_endpoint, self.handle.get('endpoint'))
+                return self._public()
+            self._starting_task = asyncio.current_task()
+            try:
+                cfg = dict(self.handle.get('adopted_config') or getattr(self, '_adopted_config', None) or self._config)
+                card_gpu = normalize_handoff_gpu(handoff)
+                engine = str(cfg.get('engine') or 'llama_cpp').strip().lower()
+                engine_label = 'NInfer' if engine == 'ninfer' else 'llama.cpp'
+                bin_label = 'ninfer-serve' if engine == 'ninfer' else 'llama-server (CUDA 12.8)'
+                await self._safe_event('bootstrapping', f'同卡接管 {card_gpu} 成功，正在准备 {engine_label} CUDA 环境')
+                code = (ROOT / 'colab' / 'llm_bootstrap.py').read_text(encoding='utf-8')
+                stage_messages = {
+                    'binary': ('downloading_binary', f'正在安装或校验 {bin_label}'),
+                    'model': ('downloading_model', f'正在拉取模型权重：{PurePosixPath(cfg["filename"]).name}'),
+                    'starting': ('starting_llm', f'正在加载 {cfg["model_alias"]} 至显存并启动 OpenAI API'),
+                }
+
+                async def _on_stdout_line(line: str):
+                    if line.startswith('LLM_STAGE:'):
+                        stage_key = line[len('LLM_STAGE:'):].strip()
+                        if stage_key in stage_messages:
+                            st_name, st_msg = stage_messages[stage_key]
+                            await self._safe_event(st_name, st_msg)
+
+                boot_cfg = await self._build_boot_config(cfg)
+                result = await self.execute(
+                    code + '\nbootstrap_llm(' + repr(boot_cfg) + ')',
+                    timeout=1800,
+                    on_line=_on_stdout_line,
+                )
+                if self.handle.get('endpoint') != expected_endpoint:
+                    return self._public()
+                if result.get('executionError'):
+                    err = result['executionError']
+                    detail = f"{err.get('name', 'Error')}: {err.get('value', '')}".strip(': ')
+                    raise AdapterError(f'同卡切换后大模型服务启动失败：{detail or "请检查启动日志"}')
+
+                ready_line = next((v for v in result['stdout'].splitlines() if v.startswith('LLM_READY:')), None)
+                if not ready_line:
+                    raise AdapterError(f'{bin_label} 就绪信号缺失，请检查启动日志')
+                ready_info = json.loads(ready_line[len('LLM_READY:'):])
+                mem_patch = {}
+                try:
+                    used, total = str(ready_info.get('memory') or '').splitlines()[0].split(',')
+                    mem_patch.update(memory_used=int(used.strip()) * 1024**2, memory_total=int(total.strip()) * 1024**2)
+                except (ValueError, IndexError):
+                    pass
+
+                ready_ts = time.time()
+                self.last_activity = ready_ts
+                self._health_failures = 0
+                self._save(
+                    state='ready',
+                    engine=ready_info.get('engine') or engine,
+                    actual_gpu=ready_info.get('gpu') or card_gpu,
+                    loaded_models=ready_info.get('models') or [cfg['model_alias']],
+                    model_alias=cfg['model_alias'],
+                    repo_id=cfg['repo_id'],
+                    filename=cfg['filename'],
+                    error=None,
+                    disconnected_at=None,
+                    ready_at=ready_ts,
+                    last_activity=ready_ts,
+                    next_retry_at=None,
+                    stopped_at=None,
+                    stop_reason=None,
+                    stop_trigger=None,
+                    **mem_patch,
+                )
+                try:
+                    await asyncio.wait_for(self.quota(force=True), timeout=8)
+                except Exception:
+                    pass
+                await self._safe_event('ready', f'大模型 {cfg["model_alias"]} 已在同张 {card_gpu} 就绪（OpenAI API 可用）')
+                self._schedule_prewarm()
+                return self._public()
+            except BaseException as exc:
+                if self.handle.get('endpoint') == expected_endpoint:
+                    self._save(
+                        state='error',
+                        ready_at=None,
+                        next_retry_at=None,
+                        error='启动被取消' if isinstance(exc, asyncio.CancelledError) else str(exc) if isinstance(exc, AdapterError) else '同卡切换大模型失败，请检查连接与日志',
+                    )
+                    await self._safe_event('error', self.handle['error'])
+                raise
+            finally:
+                self._starting_task = None
+
+    async def detach_for_handoff(self, *, target_label: str = '绘画') -> dict:
+        """Stop llama-server/ninfer-serve inside the Colab VM to free VRAM and hand over the live VM handle without unassigning."""
+        async with self.lifecycle_lock:
+            endpoint = self.handle.get('endpoint')
+            state = self.handle.get('state')
+            if not endpoint or state not in {'ready', 'error'}:
+                raise AdapterError('当前大模型机器未处于可同卡移交的运行状态')
+            if int(self._active_requests or 0) > 0:
+                raise AdapterError('大模型当前有进行中的请求，请等待完成后再同卡切换')
+            card_gpu = normalize_handoff_gpu(self.handle)
+            # Read bootstrap code BEFORE transitioning to stopping so missing files never strand the state.
+            code = (ROOT / 'colab' / 'llm_bootstrap.py').read_text(encoding='utf-8')
+            stop_verify = (
+                code
+                + "\n"
+                + "import json as _h_json, os as _h_os, subprocess as _h_sub, time as _h_time\n"
+                + "from pathlib import Path as _HPath\n"
+                + "_stop()\n"
+                + "_my_pid = _h_os.getpid()\n"
+                + "def _is_zombie(pid):\n"
+                + "    try:\n"
+                + "        for _ln in _HPath(f'/proc/{pid}/status').read_text(errors='replace').splitlines():\n"
+                + "            if _ln.startswith('State:'):\n"
+                + "                return 'Z' in _ln.split(':', 1)[1]\n"
+                + "    except Exception:\n"
+                + "        return True\n"
+                + "    return False\n"
+                + "def _scan_llm_pids():\n"
+                + "    found = []\n"
+                + "    for _e in _HPath('/proc').iterdir():\n"
+                + "        if not _e.name.isdigit():\n"
+                + "            continue\n"
+                + "        _p = int(_e.name)\n"
+                + "        if _p == _my_pid or _is_zombie(_p):\n"
+                + "            continue\n"
+                + "        try:\n"
+                + "            _cmd = (_e / 'cmdline').read_bytes()\n"
+                + "            if any(_tok in _cmd for _tok in (b'llama-server', b'ninfer-serve', b'frpc-llm')):\n"
+                + "                found.append(_p)\n"
+                + "        except Exception:\n"
+                + "            pass\n"
+                + "    return found\n"
+                + "_rem = _scan_llm_pids()\n"
+                + "_gpu_apps = []\n"
+                + "_smi_rc = 0\n"
+                + "_smi_err = ''\n"
+                + f"_is_cpu = {card_gpu == 'CPU'!r}\n"
+                + "if not _is_cpu:\n"
+                + "    _vram_deadline = _h_time.monotonic() + 5.0\n"
+                + "    while True:\n"
+                + "        _out = _h_sub.run(['nvidia-smi', '--query-compute-apps=pid,used_memory', '--format=csv,noheader,nounits'], capture_output=True, text=True)\n"
+                + "        _smi_rc = int(_out.returncode)\n"
+                + "        _smi_err = (_out.stderr or '').strip()\n"
+                + "        if _smi_rc != 0:\n"
+                + "            break\n"
+                + "        _gpu_apps = [ln.strip() for ln in (_out.stdout or '').splitlines() if ln.strip()]\n"
+                + "        if not _gpu_apps or _h_time.monotonic() >= _vram_deadline:\n"
+                + "            break\n"
+                + "        _h_time.sleep(0.5)\n"
+                + "_ok = (len(_rem) == 0) and (_smi_rc == 0) and (len(_gpu_apps) == 0)\n"
+                + "print('HANDOFF_LLM_STOPPED:' + _h_json.dumps({'ok': _ok, 'remaining_pids': _rem, 'gpu_apps': _gpu_apps, 'smi_rc': _smi_rc, 'smi_err': _smi_err}))\n"
+            )
+            prev_handle = copy.deepcopy(self.handle)
+            entered_stopping = False
+            try:
+                # Transition to stopping BEFORE terminating LLM server so new chat requests are rejected immediately.
+                entered_stopping = True
+                await self._event('stopping', f'正在停止大模型服务释放显存，准备同卡移交至 {target_label}…')
+                await self._close_proxy_pool()
+                res = await self.execute(stop_verify, timeout=45)
+                if res.get('executionError'):
+                    raise AdapterError(f'执行停止脚本出错：{res["executionError"]}')
+                marker = next(
+                    (ln[len('HANDOFF_LLM_STOPPED:'):] for ln in (res.get('stdout') or '').splitlines() if ln.startswith('HANDOFF_LLM_STOPPED:')),
+                    None,
+                )
+                if not marker:
+                    raise AdapterError('未收到大模型服务停止与显存释放确认信号')
+                info = json.loads(marker)
+                if not info.get('ok'):
+                    if info.get('smi_rc', 0) != 0:
+                        raise AdapterError(f'nvidia-smi 显存校验失败（rc={info.get("smi_rc")}）：{info.get("smi_err") or "unknown"}')
+                    raise AdapterError(
+                        f'大模型进程或显存未能完全释放（remaining={info.get("remaining_pids")}, gpu_apps={info.get("gpu_apps")}）'
+                    )
+                # Refresh quota inside cancellation-protected block to establish a fresh CU boundary.
+                try:
+                    await asyncio.wait_for(self.quota(force=True), timeout=3)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+            except BaseException as exc:
+                # Never restore fake 'ready' after proxy pool closure / stop attempt: retain live endpoint in 'error'.
+                if entered_stopping:
+                    latest_conn = {
+                        k: self.handle.get(k) for k in ('proxy_url', 'proxy_token', 'proxy_expires_at', 'kernel_id')
+                        if self.handle.get(k) is not None
+                    }
+                    err_msg = (
+                        '同卡移交被取消，已保留原实例（状态待确认）'
+                        if isinstance(exc, asyncio.CancelledError)
+                        else f'停止大模型服务释放显存失败，已中止同卡移交并保留原实例：{exc}'
+                    )
+                    recovered = copy.deepcopy(prev_handle)
+                    recovered.update(latest_conn)
+                    recovered['state'] = 'error'
+                    recovered['ready_at'] = None
+                    recovered['error'] = err_msg
+                    recovered['message'] = err_msg
+                    self.handle = recovered
+                    self._save()
+                    try:
+                        await asyncio.shield(self._safe_event('error', err_msg))
+                    except Exception:
+                        pass
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise AdapterError(f'停止大模型服务释放显存失败，已中止同卡移交并保留原实例：{exc}') from None
+
+            # From here to return is strictly synchronous (zero await points) so cancellation can never orphan the handle.
+            aid = self._effective_account_id(self.handle.get('colab_account'))
+            current_balance = _current_ledger_balance(self.cu_ledger, aid)
+            latest_snapshot = copy.deepcopy(prev_handle)
+            for k in ('proxy_url', 'proxy_token', 'proxy_expires_at', 'kernel_id'):
+                if self.handle.get(k) is not None:
+                    latest_snapshot[k] = self.handle.get(k)
+            handoff = {
+                k: latest_snapshot.get(k) for k in (
+                    'endpoint', 'proxy_url', 'proxy_token', 'proxy_expires_at',
+                    'kernel_id', 'assign_params', 'request_id', 'colab_account',
+                    'gpu', 'actual_gpu', 'high_ram', 'mode',
+                )
+            }
+            handoff['gpu'] = card_gpu
+            handoff['handoff_balance'] = current_balance
+            handoff['_source_handle'] = latest_snapshot
+            if self.cu_ledger is not None:
+                try:
+                    self.cu_ledger.end_session(self.scope, reason='handoff_to_image')
+                except Exception as exc:
+                    log.warning('CU ledger end_session on LLM handoff failed: %s', exc)
+            prev_logs = list(self.handle.get('logs') or [])[-180:]
+            reason_text = f'已同卡移交至 {target_label}（保留 Colab 实例 {endpoint}）'
+            handoff['_off_reason'] = reason_text
+            self.handle = {
+                'state': 'off',
+                'stopped_at': time.time(),
+                'stop_reason': reason_text,
+                'stop_trigger': 'handoff',
+                'logs': prev_logs,
+            }
+            self._save()
+            self._adopted_config = None
+            self._health_failures = 0
+            self._control_kernel_id = None
+            self._kernel_verified_at = 0.0
+            return handoff
+
+    def restore_from_handoff(self, handoff: dict, error_message: str) -> dict:
+        """Restore complete source handle (in error state, never fake ready) and CU session if target reservation fails."""
+        prev = copy.deepcopy(handoff.get('_source_handle') or {})
+        if not prev:
+            prev = {
+                k: handoff[k] for k in (
+                    'endpoint', 'proxy_url', 'proxy_token', 'proxy_expires_at',
+                    'kernel_id', 'assign_params', 'request_id', 'colab_account',
+                    'gpu', 'actual_gpu', 'high_ram', 'mode',
+                )
+                if handoff.get(k) is not None
+            }
+        prev['state'] = 'error'
+        prev['ready_at'] = None
+        prev['error'] = error_message
+        prev['message'] = error_message
+        prev['stopped_at'] = None
+        prev['stop_reason'] = None
+        prev['stop_trigger'] = None
+        self.handle = prev
+        if isinstance(prev.get('adopted_config'), dict):
+            self._adopted_config = copy.deepcopy(prev['adopted_config'])
+        self._save()
+        if self.cu_ledger is not None and prev.get('endpoint'):
+            aid = self._effective_account_id(prev.get('colab_account'))
+            try:
+                self.cu_ledger.bind_endpoint(
+                    self.scope,
+                    prev['endpoint'],
+                    gpu=handoff.get('gpu') or prev.get('gpu') or 'L4',
+                    model=prev.get('model_alias'),
+                    account_id=aid,
+                    start_balance=handoff.get('handoff_balance'),
+                )
+            except Exception as exc:
+                log.warning('CU ledger restore bind_endpoint on LLM handoff rollback failed: %s', exc)
+        return self._public()
+
     async def restart_server(self):
         async with self.lifecycle_lock:
             if not self.handle.get('endpoint'):
                 raise AdapterError('大模型 GPU 尚未启动')
-            cfg = dict(self._config)
+            cfg = dict(self.handle.get('adopted_config') or getattr(self, '_adopted_config', None) or self._config)
             engine = str(cfg.get('engine') or 'llama_cpp').strip().lower()
             bin_label = 'ninfer-serve' if engine == 'ninfer' else 'llama-server'
             await self._event('starting_llm', f'重启 {bin_label} 服务，保留 GPU 与已缓存权重')

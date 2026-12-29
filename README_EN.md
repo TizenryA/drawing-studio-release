@@ -21,7 +21,7 @@
   <img src="docs/screenshots/hero-draw-dark.webp" alt="Drawing Studio Draw Workbench (Dark Desktop)" width="100%" />
 </a>
 
-> **[Try the Live Interactive Frontend Demo (GitHub Pages)](https://tizenrya.github.io/drawing-studio-release/)** — 100% browser-simulated, **zero compute cost**. Explore all **6 workbenches**, **39 bundled workflows**, the **MOSS Visual Layout Editor**, **Drive Model Downloader**, and **LLM Studio**.
+> **[Try the Live Interactive Frontend Demo (GitHub Pages)](https://tizenrya.github.io/drawing-studio-release/)** — 100% browser-simulated, **zero compute cost**. Explore all **6 workbenches**, **58 bundled workflows**, the **MOSS Visual Layout Editor**, **92-model Drive Downloader**, and **LLM Studio**.
 
 </div>
 
@@ -46,9 +46,9 @@
 | :--- | :--- |
 | **🎨 Draw** | SDXL / MOSS Base & SFT / Krea2 / Anima / Illustrious, MiniMax H3 dual-route video (`keyframes` & `continue`), SeedVR2 image/video refinement, interactive MOSS visual coordinate composer, Markdown batch prompt parser, mask painting, and independent multi-LoRA slots. |
 | **⏳ Tasks** | Immutable graph snapshots at submission, server-paginated history, `.part` resumable sync progress on failed/canceled transfers, per-stage timing breakdown, and live SSE updates. |
-| **📦 Models** | Scans 14 Drive model categories and includes **One-Click Model Downloader to Google Drive** (HuggingFace / `hf-mirror` / Civitai / direct URLs) via bounded `8 MiB` server streaming (`0 CU`) or high-speed Colab relay. |
+| **📦 Models** | Scans 14 Drive model categories and includes a **92-model One-Click Downloader to Google Drive** (HuggingFace / `hf-mirror` / Civitai / direct URLs) via bounded `8 MiB` server streaming (`0 CU`) or high-speed Colab relay (with HTML/login-gate detection & Civitai Token prompts). |
 | **🖼️ Gallery** | 3-tier progressive media pipeline (`512×768` thumbnails → `1600px` WebP previews in 512 MB LRU → lossless originals in 256 MB LRU + HTTP `206` video streaming), Drive project folders, parameter reuse, and batch ZIP export. |
-| **🖥️ Machine & Quota** | Hot-swappable multi-account Colab OAuth slots, anti-downgrade GPU queue hunting, `High-RAM` toggle, dual ComfyUI ports (`8188/8189`), and live CU consumption tracking. |
+| **🖥️ Machine & Quota** | Hot-swappable multi-account Colab OAuth slots, anti-downgrade GPU queue hunting, `High-RAM` toggle, **same-GPU Drawing ↔ LLM handoff without releasing the VM**, dual ComfyUI ports (`8188/8189`), and live CU consumption tracking. |
 | **🧠 LLM Studio** | Dual-engine runner for `NInfer` (`Qwen4-35B-A3B` L4 256K / G4 512K) & `llama.cpp` (`Essay Humanizer v2.0` 4B/9B / `Qwen3.8` GGUF), exposing OpenAI Chat / Completions / Embeddings / Responses APIs with Keep-Alive WS pooling, SSE heartbeats, and optional `frpc`. |
 
 ---
@@ -128,13 +128,13 @@
 
 | Platform | Recommended Method | Notes |
 | :--- | :--- | :--- |
-| **Android APK** | Install Release `drawing-studio-*-android.apk` | Self-contained Python 3.12 + FastAPI + React + 39 workflows, zero Termux setup needed |
+| **Android APK** | Install Release `drawing-studio-*-android.apk` | Self-contained Python 3.12 + FastAPI + React + 58 workflows, zero Termux setup needed |
 | **Windows 10/11** | Double-click [ops/start-windows.bat](./ops/start-windows.bat) | Auto-creates `.venv`, installs deps, merges `NO_PROXY`, manages foreground `uvicorn` & opens browser |
 | **macOS** | Double-click [ops/start-macos.command](./ops/start-macos.command) | Auto-detects Python 3.10+, sets up `.venv`, launches local UI |
 | **Linux / Docker VPS** | `docker compose up -d --build` | Runs on `127.0.0.1:8790` with `data/` and `config/private/` mounts |
 | **Android Termux** | One-liner [ops/termux-oneclick.sh](./ops/termux-oneclick.sh) | Supports `--lan` sharing & Termux:Widget shortcuts; see [ops/README-TERMUX.md](./ops/README-TERMUX.md) |
 
-> **Built-in Workflows Auto-Synced**: Starting from `v1.0.49+`, all **31 bundled public workflows + 8 code-native workflows (39 total)** are automatically synced into `data/workflows/` on server startup — no manual import script required.
+> **Built-in Workflows Auto-Synced**: Starting from `v1.0.49+`, all **50 bundled public workflows + 8 code-native workflows (58 total)** are automatically synced into `data/workflows/` on server startup — no manual import script required (100% of bundled workflow dependencies are covered in the 92-model download catalog).
 
 ### Docker VPS Quick Launch
 
@@ -287,15 +287,16 @@ curl -sS -X POST "$DRAWING_URL/api/tasks" \
 ## Advanced Reference
 
 <details>
-<summary>📦 39 Built-in Workflows (8 Code-Native + 31 Public Bundled Graphs)</summary>
+<summary>📦 58 Built-in Workflows (8 Code-Native + 50 Public Bundled Graphs)</summary>
 
 | Category | Count | Workflow IDs | Purpose |
 | :--- | :---: | :--- | :--- |
 | **Core Built-ins** | 8 | `sdxl-txt2img`, `sdxl-img2img`, `sdxl-inpaint`, `sdxl-hires`, `esrgan`, `seedvr2`, `video-seedvr2`, `supir` | Auto-detects SDXL Checkpoints & MOSS UNETs; includes ESRGAN & SeedVR2 image/video refiner graphs |
-| **MOSS Image & Dual-Sample** | 3 | `moss-base`, `moss-sft`, `krea2-moss-dual` | MOSS Base (BF16), MOSS SFT (INT8), Krea2 Turbo + MOSS dual sampling |
-| **MOSS Civitai Styles** | 6 | `moss-civitai-3415950`, `3426609`, `3430983`, `3433283`, `3436193`, `3441491` | Oblivion CGI, 3D Character Render, 2.5D/3D, Blender 3D V2 |
+| **MOSS Image / DeBand / Edit** | 7 | `moss-base`, `moss-sft`, `krea2-moss-dual`, `moss-sft-deband-*` (3), `moss-image-edit-hq-armv5` | MOSS Base/SFT, DeBand+ SLG/Spectrum/Steppe 4K, armV5 editing & dual sampling |
+| **MOSS Civitai Styles** | 6 | `moss-civitai-3415950`, `3426609`, `3430983`, `3433283`, `3436193`, `3441491` | Oblivion CGI, 3D Character Render, 2.5D/3D, Blender 3D V2 (requires Civitai Token) |
+| **H3-Image & P-Image-OSS** | 7 | `h3-image-t2i-*` (3), `h3-image-edit-v2`, `h3-image-upscale-16mp`, `h3-image-to-hyperflow-g4-v2`, `p-image-oss-edit-l4` | L4/G4 4K–16MP generation/editing, HyperFlow handoff & P-Image-OSS style-preserving edit |
 | **Anima / Illustrious** | 6 | `anima-base`, `pack-anima-seedvr2`, `pack-illustrious-seedvr2`, `hsr-style-1852115`, `3066017`, `3069004` | Clean `anima-base` preset + SeedVR2 refinement chains |
-| **MiniMax H3 Video Suite** | 16 | `h3-fl2va-keyframes-*` (4), `h3-fl2va-continue-*` (4), `h3-studio-*-mystic-v5*` (6), `h3-full-mystic-v5-*` (2) | Route A multi-keyframe & Route B tail continuation across BF16/INT8 & 8-step Turbo/20-step HQ |
+| **MiniMax H3 Video & Next-Gen 4K** | 24 | `h3-fl2va-*` (11), `h3-ref2va-fusion-sol-v2`, `h3-studio-*` (7), `h3-full-mystic-v5-*` (2), `upscale-*` (4) | Keyframes, continuation, Anti-Burn/SOL v2, KandinskySR 2.0, RelayVSR 4x, Steppe 2x, SyncTile 4K |
 
 </details>
 
