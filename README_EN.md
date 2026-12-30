@@ -4,7 +4,7 @@
 
 # Drawing Studio
 
-**ComfyUI Image & Video Studio · Private LLM Hosting (Qwen4 NInfer / Essay Humanizer v2.0) · Persistent Google Drive Storage · Dual-Port Independent GPU Scheduling**
+**ComfyUI Image & Video Studio · Private LLM Hosting (NInfer / llama.cpp) · Persistent Google Drive Storage · Dual-Port Independent GPU Scheduling**
 
 [简体中文](./README.md) · **English**
 
@@ -48,8 +48,8 @@
 | **⏳ Tasks** | Immutable graph snapshots at submission, server-paginated history, `.part` resumable sync progress on failed/canceled transfers, per-stage timing breakdown, and live SSE updates. |
 | **📦 Models** | Scans 14 Drive model categories and includes a **92-model One-Click Downloader to Google Drive** (HuggingFace / `hf-mirror` / Civitai / direct URLs) via bounded `8 MiB` server streaming (`0 CU`) or high-speed Colab relay (with HTML/login-gate detection & Civitai Token prompts). |
 | **🖼️ Gallery** | 3-tier progressive media pipeline (`512×768` thumbnails → `1600px` WebP previews in 512 MB LRU → lossless originals in 256 MB LRU + HTTP `206` video streaming), Drive project folders, parameter reuse, and batch ZIP export. |
-| **🖥️ Machine & Quota** | Hot-swappable multi-account Colab OAuth slots, anti-downgrade GPU queue hunting, `High-RAM` toggle, **same-GPU Drawing ↔ LLM handoff without releasing the VM**, dual ComfyUI ports (`8188/8189`), and live CU consumption tracking. |
-| **🧠 LLM Studio** | Dual-engine runner for `NInfer` (`Qwen4-35B-A3B` L4 256K / G4 512K) & `llama.cpp` (`Essay Humanizer v2.0` 4B/9B / `Qwen3.8` GGUF), exposing OpenAI Chat / Completions / Embeddings / Responses APIs with Keep-Alive WS pooling, SSE heartbeats, and optional `frpc`. |
+| **🖥️ Machine & Quota** | Hot-swappable multi-account Colab OAuth slots, anti-downgrade GPU capacity queuing, `High-RAM` toggle, **same-GPU Drawing ↔ LLM handoff without releasing the VM**, dual ComfyUI ports (`8188/8189`), and live CU consumption tracking. |
+| **🧠 LLM Studio** | Dual-engine runner for `NInfer` (`Qwen4-35B-A3B` L4 256K / G4 512K) & `llama.cpp` (`Qwen3.8` / `Essay Humanizer v2.0` GGUF models), exposing OpenAI Chat / Completions / Embeddings / Responses APIs with Keep-Alive WS pooling, SSE heartbeats, and optional `frpc`. |
 
 ---
 
@@ -79,8 +79,8 @@
       <br /><sub><b>MOSS Visual Coordinate Composer (6 Built-in Presets)</b></sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/llm-studio-dark.webp" alt="LLM Studio Workbench" />
-      <br /><sub><b>LLM Studio · Qwen4 NInfer + Essay Humanizer v2.0 + OpenAI API</b></sub>
+      <img src="docs/screenshots/llm-studio-dark.webp" alt="LLM Studio Private LLM Hosting & OpenAI API Workbench" />
+      <br /><sub><b>LLM Studio · Private LLM Hosting (NInfer / llama.cpp) & OpenAI API</b></sub>
     </td>
   </tr>
   <tr>
@@ -129,8 +129,8 @@
 | Platform | Recommended Method | Notes |
 | :--- | :--- | :--- |
 | **Android APK** | Install Release `drawing-studio-*-android.apk` | Self-contained Python 3.12 + FastAPI + React + 58 workflows, zero Termux setup needed |
-| **Windows 10/11** | Double-click [ops/start-windows.bat](./ops/start-windows.bat) | Auto-creates `.venv`, installs deps, merges `NO_PROXY`, manages foreground `uvicorn` & opens browser |
-| **macOS** | Double-click [ops/start-macos.command](./ops/start-macos.command) | Auto-detects Python 3.10+, sets up `.venv`, launches local UI |
+| **Windows 10/11** | Double-click root `start-windows.bat` (or [ops/start-windows.bat](./ops/start-windows.bat)) | Auto-creates `.venv`, installs deps, merges `NO_PROXY`, manages foreground `uvicorn` & opens browser |
+| **macOS** | Double-click root `start-macos.command` (or [ops/start-macos.command](./ops/start-macos.command)) | Auto-detects Python 3.10+, sets up `.venv`, launches local UI |
 | **Linux / Docker VPS** | `docker compose up -d --build` | Runs on `127.0.0.1:8790` with `data/` and `config/private/` mounts |
 | **Android Termux** | One-liner [ops/termux-oneclick.sh](./ops/termux-oneclick.sh) | Supports `--lan` sharing & Termux:Widget shortcuts; see [ops/README-TERMUX.md](./ops/README-TERMUX.md) |
 
@@ -178,10 +178,10 @@ After logging in, open **Settings → Account Authorization** in the web UI to b
 
 | Preset / Workload | Target GPU | Engine & Quantization | Speed / Context Window | Est. CU Burn |
 | :--- | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B Uncensored (Value)** | `L4 24GB` | NInfer `sm_89` · `Heretic V2 IQ4_XS` + RAM Engram + DFlash2 | **~147 tok/s** · `2 × 256K` (`int8` KV) | `2.73 ~ 4.82 CU/h` |
-| **Qwen4-35B-A3B Uncensored (Full)** | `G4 96GB` | NInfer `sm_120a` · `AllowA4 NVFP4` + Resident PLE + DFlash2 (`K=7`) | **~432 tok/s** · `12 × 512K` (`nvfp4` KV) | `~12.0 CU/h` (prior) |
-| **Essay Humanizer v2.0 (4B / 9B)** | `T4 16GB` / `L4` | `llama.cpp` · 4B GRPO `Q8_0` (`4.61 GB`) / 9B `Q4_K_M` (`5.83 GB`) | `4 × 16K` · `52/52` human eval | `~1.96 CU/h` (T4) |
-| **Qwen3.8-27B Abliterated (GGUF)** | `L4 24GB` / `A100` | `llama.cpp` · Unsloth `UD-Q4_K_XL` / `Q5_K_M` / `Q8_0` | `2 × 32K ~ 64K` (+ optional vision `mmproj`) | `4.82 ~ 11.77 CU/h` |
+| **Qwen4-35B-A3B (L4 Value)** | `L4 24GB` | NInfer `sm_89` · `IQ4_XS` + RAM Engram + DFlash2 | **~147 tok/s** · `2 × 256K` (`int8` KV) | `2.73 ~ 4.82 CU/h` |
+| **Qwen4-35B-A3B (G4 Full)** | `G4 96GB` | NInfer `sm_120a` · `NVFP4` + Resident PLE + DFlash2 (`K=7`) | **~432 tok/s** · `12 × 512K` (`nvfp4` KV) | `~12.0 CU/h` (prior) |
+| **Essay Humanizer v2.0 (4B / 9B Polish)** | `T4 16GB` / `L4` | `llama.cpp` · 4B `Q8_0` (`4.61 GB`) / 9B `Q4_K_M` (`5.83 GB`) | `4 × 16K` · Academic text polishing | `~1.96 CU/h` (T4) |
+| **Qwen3.8-27B (General GGUF)** | `L4 24GB` / `A100` | `llama.cpp` · Dynamic `UD-Q4_K_XL` / `Q5_K_M` / `Q8_0` | `2 × 32K ~ 64K` (+ optional vision `mmproj`) | `4.82 ~ 11.77 CU/h` |
 | **ComfyUI Image & Video** | `T4 / L4 / A100 / H100 / G4` | MOSS Base & SFT / Krea2 / SDXL / MiniMax H3 / SeedVR2 | Dual ports `8188 / 8189` concurrent / exclusive heavy | Live tracked per GPU |
 
 ---
@@ -219,7 +219,7 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="qwen4-35b-a3b-uncensored",
+    model="qwen4-35b-a3b",  # Any alias auto-matches on single-model runtimes
     messages=[{"role": "user", "content": "Summarize why KV-cache quantization helps 256K context."}],
     stream=True,
 )
@@ -346,5 +346,7 @@ python3 -m unittest discover -s backend -t . -p "test_*.py" -v
 - **[LINUX DO](https://linux.do/)** — Sincere, friendly, united, and professional tech community
 - **[ComfyUI](https://github.com/comfyanonymous/ComfyUI)** — Modular diffusion inference node engine
 - **[OpenMOSS](https://github.com/OpenMOSS)** — Open MOSS Image generation ecosystem
+
+> **Usage & Compliance Note**: Drawing Studio is a self-hosted control plane only and bundles no third-party accounts or model weights. Users supply their own GCP OAuth client, Google Drive storage, and Google Colab Compute Units (with built-in idle auto-shutdown). Please follow Google Colab / Drive Terms of Service and applicable laws.
 
 Released under the **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)**. Modified versions distributed or exposed as a network service (Web / SaaS / API) must release corresponding complete source code under AGPL-3.0. See [LICENSE](./LICENSE) for details.

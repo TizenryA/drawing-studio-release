@@ -4,7 +4,7 @@
 
 # Drawing Studio
 
-**ComfyUI AI 绘图/视频 · 私有大模型 LLM 托管（Qwen4 NInfer / Essay Humanizer v2.0）· Google Drive 持久化冷存 · 双端口独立 GPU 调度**
+**ComfyUI AI 绘图/视频 · 私有大模型 LLM 托管（NInfer / llama.cpp）· Google Drive 持久化冷存 · 双端口独立 GPU 调度**
 
 **简体中文** · [English](./README_EN.md)
 
@@ -48,8 +48,8 @@
 | **⏳ 任务 (`Tasks`)** | 提交即冻结计算图快照，支持服务端分页历史、失败/取消保留 `.part` 续传进度条、多维度耗时长统计与 SSE 实时推送。 |
 | **📦 模型 (`Models`)** | 自动扫描 Google Drive 14 类目录，内置 **92 款公开模型一键直达 Google Drive**（HuggingFace / `hf-mirror` / Civitai / URL 直传，支持 `8 MiB` 有界流式上传或 Colab 机房带宽直传，含登录页 HTML 拦截与 Civitai Token 提示）。 |
 | **🖼️ 图库 (`Gallery`)** | 三层分级加载（`512×768` 列表缩略图 → `1600px` 预览 512 MB LRU → 无损原片 256 MB LRU & HTTP 206 视频流）、项目文件夹归档、一键复用参数/续写/抽首尾帧/打包 ZIP。 |
-| **🖥️ 机器与额度 (`Machine`)** | 多 Colab 账号槽位热切换、原生排队抢卡防降级、`High-RAM` 切换、**绘画 ↔ LLM 同卡一键互切（不退卡保留实例）**、ComfyUI 双端口 `8188/8189` 并发与 CU 消耗账本。 |
-| **🧠 大模型 (`LLM Studio`)** | NInfer（Qwen4 35B-A3B L4 256K / G4 512K 满血）+ llama.cpp（Essay Humanizer v2.0 论文去 AI 味 / Qwen3.8 GGUF），OpenAI Chat / Completions / Embeddings / Responses API，Keep-Alive WS 代理池、长 Prefill SSE 心跳与可选 FRP 直连。 |
+| **🖥️ 机器与额度 (`Machine`)** | 多 Colab 账号槽位热切换、按需算力排队等待与防降级策略、`High-RAM` 切换、**绘画 ↔ LLM 同卡一键互切（不退卡保留实例）**、ComfyUI 双端口 `8188/8189` 并发与 CU 消耗账本。 |
+| **🧠 大模型 (`LLM Studio`)** | NInfer（Qwen4 35B-A3B L4 256K / G4 512K）+ llama.cpp（Qwen3.8 / Essay Humanizer v2.0 等 GGUF 模型），OpenAI Chat / Completions / Embeddings / Responses API，Keep-Alive WS 代理池、长 Prefill SSE 心跳与可选 FRP 直连。 |
 
 ---
 
@@ -79,8 +79,8 @@
       <br /><sub><b>MOSS 可视化 JSON 坐标排版（6 套排版预设）</b></sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/llm-studio-dark.webp" alt="LLM Studio Qwen4 与论文去 AI 味工作台" />
-      <br /><sub><b>LLM Studio · Qwen4 NInfer + Essay Humanizer v2.0 + OpenAI API</b></sub>
+      <img src="docs/screenshots/llm-studio-dark.webp" alt="LLM Studio 私有大模型托管与 OpenAI API 工作台" />
+      <br /><sub><b>LLM Studio · 私有大模型托管（NInfer / llama.cpp）与 OpenAI API</b></sub>
     </td>
   </tr>
   <tr>
@@ -129,8 +129,8 @@
 | 运行环境 | 推荐方式 | 说明 |
 | :--- | :--- | :--- |
 | **Android 手机** | 下载 Release `drawing-studio-*-android.apk` | 一体化内置 Python 3.12 + FastAPI + React + `58` 工作流，开箱免配环境 |
-| **Windows 10/11** | 双击 [ops/start-windows.bat](./ops/start-windows.bat) | 自动建 `.venv`、装依赖、合并 `NO_PROXY` 前台托管 `uvicorn` 与自动弹窗 |
-| **macOS** | 双击 [ops/start-macos.command](./ops/start-macos.command) | 自动检测 Python 3.10+、装依赖、拉起浏览器控制台 |
+| **Windows 10/11** | 双击根目录 `start-windows.bat`（或 [ops/start-windows.bat](./ops/start-windows.bat)） | 自动建 `.venv`、装依赖、合并 `NO_PROXY` 前台托管 `uvicorn` 与自动弹窗 |
+| **macOS** | 双击根目录 `start-macos.command`（或 [ops/start-macos.command](./ops/start-macos.command)） | 自动检测 Python 3.10+、装依赖、拉起浏览器控制台 |
 | **Linux / VPS** | `docker compose up -d --build` | 单容器常驻，默认监听 `127.0.0.1:8790`，配合 Caddy/Nginx HTTPS 反代 |
 | **Android Termux** | 一行脚本 [ops/termux-oneclick.sh](./ops/termux-oneclick.sh) | 支持 `--lan` 局域网与 Termux:Widget 桌面图标，详见 [ops/README-TERMUX.md](./ops/README-TERMUX.md) |
 
@@ -178,10 +178,10 @@ curl -fsSL https://raw.githubusercontent.com/TizenryA/drawing-studio-release/mai
 
 | 场景 / 预设 | 推荐显卡 | 架构 / 量化 | 实测速度 / 上下文 | CU 参考费率 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B 无审核（性价比版）** | `L4 24GB` | NInfer `sm_89` · `Heretic V2 IQ4_XS` + RAM Engram + DFlash2 | **~147 tok/s** · `2 × 256K`（KV `int8`） | `2.73 ~ 4.82 CU/h` |
-| **Qwen4-35B-A3B 无审核（满血版）** | `G4 96GB` | NInfer `sm_120a` · `AllowA4 NVFP4` + PLE 驻显 + DFlash2 (`K=7`) | **~432 tok/s** · `12 × 512K`（KV `nvfp4`） | `~12.0 CU/h`（先验） |
-| **Essay Humanizer v2.0（4B / 9B 去 AI 味）** | `T4 16GB` / `L4` | `llama.cpp` · 4B GRPO `Q8_0` (`4.61 GB`) / 9B `Q4_K_M` (`5.83 GB`) | `4 × 16K` · 52/52 人工判定 | `~1.96 CU/h` (T4) |
-| **Qwen3.8-27B 无审核（通用 GGUF）** | `L4 24GB` / `A100` | `llama.cpp` · Unsloth Dynamic `UD-Q4_K_XL` / `Q5_K_M` / `Q8_0` | `2 × 32K ~ 64K`（可选视觉 mmproj） | `4.82 ~ 11.77 CU/h` |
+| **Qwen4-35B-A3B（L4 性价比版）** | `L4 24GB` | NInfer `sm_89` · `IQ4_XS` + RAM Engram + DFlash2 | **~147 tok/s** · `2 × 256K`（KV `int8`） | `2.73 ~ 4.82 CU/h` |
+| **Qwen4-35B-A3B（G4 满血版）** | `G4 96GB` | NInfer `sm_120a` · `NVFP4` + PLE 驻显 + DFlash2 (`K=7`) | **~432 tok/s** · `12 × 512K`（KV `nvfp4`） | `~12.0 CU/h`（先验） |
+| **Essay Humanizer v2.0（4B / 9B 文本润色）** | `T4 16GB` / `L4` | `llama.cpp` · 4B `Q8_0` (`4.61 GB`) / 9B `Q4_K_M` (`5.83 GB`) | `4 × 16K` · 学术文本润色 | `~1.96 CU/h` (T4) |
+| **Qwen3.8-27B（通用 GGUF）** | `L4 24GB` / `A100` | `llama.cpp` · Dynamic `UD-Q4_K_XL` / `Q5_K_M` / `Q8_0` | `2 × 32K ~ 64K`（可选视觉 mmproj） | `4.82 ~ 11.77 CU/h` |
 | **ComfyUI 生图与视频** | `T4 / L4 / A100 / H100 / G4` | MOSS Base & SFT / Krea2 / SDXL / MiniMax H3 / SeedVR2 | 支持双端口 `8188 / 8189` 并发与重任务独占 | 按实际卡型自动追踪 |
 
 ---
@@ -219,7 +219,7 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="qwen4-35b-a3b-uncensored",
+    model="qwen4-35b-a3b",  # 单模型运行时支持任意别名自动匹配
     messages=[{"role": "user", "content": "用三点概括为什么要在推理引擎中压缩 KV Cache"}],
     stream=True,
 )
@@ -347,5 +347,7 @@ python3 -m unittest discover -s backend -t . -p "test_*.py" -v
 - **[LINUX DO](https://linux.do/)** — 真诚、友善、团结、专业的新理想型技术社区
 - **[ComfyUI](https://github.com/comfyanonymous/ComfyUI)** — 模块化扩散模型节点推理引擎
 - **[OpenMOSS](https://github.com/OpenMOSS)** — MOSS Image 开源图像生成生态
+
+> **使用与合规说明**：本项目为纯自托管控制面工具，不内置任何第三方账号或模型权重。使用者需自行配置 GCP OAuth 客户端、Google Drive 存储与 Google Colab Compute Units（内置空闲自动关机机制），请遵守 Google Colab / Drive 服务条款及所在地区法律法规。
 
 本项目基于 **[GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE)** 开源发布。任何衍生版本或基于修改版向第三方提供网络服务（Web / SaaS / API）时，均须按 AGPL-3.0 条款公开对应完整源代码，详情参阅 [LICENSE](./LICENSE)。
